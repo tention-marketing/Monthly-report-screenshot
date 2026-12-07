@@ -17,7 +17,7 @@ const DEVELOPER_CLI_HARNESSES = new Set([
   "apps/api/src/reports/pdf-smoke.ts",
 ]);
 const SOURCE_ROOTS = ["apps/extension/src", "apps/api/src", "packages/api-client/src", "packages/report-core/src", "packages/report-domain/src", "packages/report-schema/src"];
-const CLIENT_SPECIFIC = /autoled|club[\s_-]?furniture|f577d631|701a35ea|01HWZSHD83RW7CYWQ6EVVQD2BK|01H2XYS7EKZT3VVQYBQ19GTVW1/i;
+const CLIENT_SPECIFIC = /autoled|club[\s_-]?furniture|tallow[\s_-]?me[\s_-]?pretty|f577d631|701a35ea|01HWZSHD83RW7CYWQ6EVVQD2BK|01H2XYS7EKZT3VVQYBQ19GTVW1/i;
 
 function productFiles(directory: string): string[] {
   return readdirSync(directory).flatMap((name) => {

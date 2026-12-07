@@ -13,6 +13,13 @@ export interface CampaignRow {
   name: string; type: string | null; status: "Sent" | string; sendDate: string | null;
   openRate: string | null; clickRate: string | null; placedOrderValue: number | null; domOrder: number;
 }
+/**
+ * Worst-case time the injected Campaigns adapter may take: the sum of its per-stage budgets (page 30 s, period 55 s,
+ * table 25 s, status 35 s, month+status reconcile 45 s, ranking 35 s). A healthy page uses a few seconds per stage;
+ * only a page that never becomes ready uses them all. The executeScript and runner limits are derived from it, so an
+ * outer timeout never cuts a stage short (a test keeps this equal to the in-page STAGE_BUDGET_MS sum).
+ */
+export const CAMPAIGNS_ADAPTER_BUDGET_MS = 225_000;
 export interface CampaignTargetBounds { x: number; y: number; width: number; height: number; viewportWidth: number; viewportHeight: number; availableRowCount: number; includedRowCount: number; periodProof?: Record<string, unknown>; ranking?: Record<string, unknown>; visibleControls?: Array<Record<string, string | boolean | null>>; stageTimingsMs?: Record<string, number> }
 export interface CampaignsCaptureRequest { clientName: string; clientTimezone: string; conversionMetric: string; desiredCount: number; period: Pick<ReportPeriod, "startDate" | "endDate">; }
 export interface CampaignsEvidence { accountIdentity: string; clientTimezone: string; visibleMetricLabel: string; rankingMethod: "klaviyo-native-sort" | "complete-result-set"; eligibleRowCount: number; includedRowCount: number; rows: Array<Omit<CampaignRow, "domOrder" | "placedOrderValue"> & { status: "Sent"; placedOrderValue: number }>; }
@@ -231,14 +238,33 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
       const label = (node: Element) => normalize([node.getAttribute("aria-label"), node.getAttribute("title"), node.getAttribute("data-testid"), text(node)].filter(Boolean).join(" "));
       // Once the period stage starts, every failure carries what was observed on the date filter and how it parsed.
       let periodEvidence: Record<string, unknown> | null = null;
-      const failure = (code: CampaignsFailureCode, message: string, diagnostics: Record<string, unknown> = {}): CampaignsAdapterResult => ({ ok: false, code, message, diagnostics: { sourceUrl: `${location.origin}${location.pathname}`, ...(periodEvidence ? { periodProof: { ...periodEvidence } } : {}), ...diagnostics } });
+      // Every failure carries one structured Top Campaigns readiness snapshot (no auth data, no full URLs with tokens).
+      let readinessSnapshot: () => Record<string, unknown> = () => ({});
+      let failureReason: string | null = null;
+      const failure = (code: CampaignsFailureCode, message: string, diagnostics: Record<string, unknown> = {}): CampaignsAdapterResult => {
+        let topCampaigns: Record<string, unknown>;
+        try { topCampaigns = { ...readinessSnapshot(), finalFailureReason: failureReason ?? code }; } catch { topCampaigns = { finalFailureReason: failureReason ?? code }; }
+        return { ok: false, code, message, diagnostics: { sourceUrl: `${location.origin}${location.pathname}`, ...(periodEvidence ? { periodProof: { ...periodEvidence } } : {}), ...diagnostics, topCampaigns } };
+      };
       const path = location.pathname.replace(/\/$/, "");
       if (path !== "/omnicampaigns") return failure("CAMPAIGNS_ROUTE_REQUIRED", "Top Campaigns must be captured from the Klaviyo Campaigns listing.");
       const controls = () => Array.from(document.querySelectorAll("button,[role=button],[role=combobox],input,select")).filter(visible);
       const controlBy = (matcher: RegExp) => controls().filter((node) => matcher.test(label(node)));
       // Klaviyo is a React app: every readiness condition below is polled until it
       // holds or its bounded deadline passes, never assumed from a single read.
-      const overallDeadline = Date.now() + 55_000;
+      // Each stage has its OWN bounded budget. One shared 55 s budget let a slow page/period/table stage leave the
+      // Status = Sent check (the last stage) with seconds or nothing to observe Klaviyo's re-render, so a filter
+      // that was being applied correctly failed as TOP_CAMPAIGNS_STATUS_FILTER_NOT_APPLIED on slower accounts.
+      const STAGE_BUDGET_MS = { page: 30_000, period: 55_000, table: 25_000, status: 35_000, reconcile: 45_000, ranking: 35_000 } as const;
+      const adapterStartedAt = Date.now();
+      const stageTimings: Record<string, number> = {};
+      let stageName: keyof typeof STAGE_BUDGET_MS = "page"; let stageStartedAt = adapterStartedAt;
+      let overallDeadline = adapterStartedAt + STAGE_BUDGET_MS.page;
+      const snapshotBase = () => ({ client: request.clientName, requestedMonth: `${request.period.startDate} – ${request.period.endDate}`, requestedStatus: "Sent", pageUrl: `${location.origin}${location.pathname}`,
+        attemptDurationMs: Date.now() - adapterStartedAt, stage: stageName, stageBudgetsMs: STAGE_BUDGET_MS,
+        stageTimings: { ...stageTimings, [`${stageName}Ms`]: (stageTimings[`${stageName}Ms`] ?? 0) + Date.now() - stageStartedAt } });
+      readinessSnapshot = snapshotBase;
+      const beginStage = (name: keyof typeof STAGE_BUDGET_MS) => { stageTimings[`${stageName}Ms`] = (stageTimings[`${stageName}Ms`] ?? 0) + Date.now() - stageStartedAt; stageName = name; stageStartedAt = Date.now(); overallDeadline = stageStartedAt + STAGE_BUDGET_MS[name]; };
       const pause = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms));
       const loading = () => Array.from(document.querySelectorAll("[aria-busy=true],[role=progressbar],[data-loading=true]")).some(visible);
       async function waitUntil<T>(probe: () => T | null | undefined | false, timeoutMs: number): Promise<T | null> {
@@ -251,6 +277,7 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
         }
       }
       const headings = () => Array.from(document.querySelectorAll("h1,h2,h3,[role=heading]")).filter(visible).map(text);
+      readinessSnapshot = () => ({ ...snapshotBase(), pageIdentity: headings().find((value) => /^campaigns?$/i.test(value)) ?? null, loadingState: loading() });
       const readinessDiagnostics = () => ({ title: document.title, headings: headings().slice(0, 8).map((value) => value.slice(0, 60)), tables: document.querySelectorAll("table,[role=grid],[role=table]").length, loading: loading() });
       const pageHeading = await waitUntil(() => headings().some((value) => /^campaigns?$/i.test(value)), 25_000);
       if (!pageHeading) return failure("CAMPAIGNS_PAGE_NOT_READY", "The authorized page did not render the Campaigns listing within 25 seconds.", readinessDiagnostics());
@@ -287,9 +314,30 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
       periodEvidence = periodProof;
       let periodControl: Element | null = null;
       // Opening the listing with the report period in its startDate/endDate query usually suffices; Klaviyo must still render it on the filter.
+      beginStage("period");
       const urlCarriesPeriod = campaignPeriodMatchesUrl(location.href, request.period);
-      const periodFromUrl = await waitUntil(provenPeriod, urlCarriesPeriod ? 15_000 : 3_000);
-      if (!periodFromUrl) {
+      // The URL month can take a moment to reach the filter, but once the filter has stably shown another range for
+      // 6 s with nothing loading, that is the account's saved state: apply the month instead of waiting longer.
+      let lastShownRange: string | null = null; let shownSince = Date.now();
+      const SAVED_RANGE_SHOWN = "\u0000saved-range-shown";
+      const urlWait = await waitUntil(() => {
+        const proven = provenPeriod();
+        if (proven) return proven;
+        const shown = periodProof.visiblePeriodText;
+        if (shown !== lastShownRange || loading()) { lastShownRange = shown; shownSince = Date.now(); }
+        return shown && Date.now() - shownSince >= 6_000 ? SAVED_RANGE_SHOWN : null;
+      }, urlCarriesPeriod ? 15_000 : 3_000);
+      const periodFromUrl = urlWait === SAVED_RANGE_SHOWN ? null : urlWait;
+      let monthApplyAttempts = 0;
+      const pageSnapshot = readinessSnapshot;
+      readinessSnapshot = () => { const filter = dateFilter(); return { ...pageSnapshot(), observedMonth: filter ? text(filter).slice(0, 80) : null, monthApplyAttempts }; };
+      /**
+       * Sets the exact report month through Klaviyo's own date control (a saved account may open on another month,
+       * "Last 30 days", or a range kept from another report). Returns a typed failure, or null once the live filter
+       * — re-queried, never a stale node — visibly shows the exact month.
+       */
+      async function applyPeriod(): Promise<CampaignsAdapterResult | null> {
+        monthApplyAttempts += 1;
         const visibleControlLabels = () => controls().map(label).filter(Boolean).slice(0, 40).map((value) => value.slice(0, 60));
         const rowSignature = () => { const table = document.querySelector("table,[role=grid],[role=table]"); return table ? Array.from(table.querySelectorAll("tbody tr,[role=row]")).slice(0, 6).map(text).join("|").slice(0, 600) : ""; };
         const popovers = () => Array.from(document.querySelectorAll("[role=dialog],[role=listbox],[role=menu],[role=tooltip],[data-popper-placement],[aria-modal=true]")).filter(visible);
@@ -297,6 +345,7 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
         const monthYear = (iso: string) => new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "long", year: "numeric" }).format(new Date(`${iso}T00:00:00.000Z`));
         const date: Record<string, unknown> = { urlCarriesPeriod, dateFilterCandidates: dateFilterCandidates().slice(0, 4).map(({ value, proximity }) => ({ value: value.slice(0, 60), proximity })), dateControlFound: false, dateControlTextBefore: null, dateDialogOpened: false, datePickerStructure: null, startValueAttempted: request.period.startDate, endValueAttempted: request.period.endDate, applyFound: false, applyClicked: false, dateControlTextAfter: null, observedPeriodAfter: null, tableReloaded: false };
         const dateFailure = (code: CampaignsFailureCode, message: string) => {
+          failureReason = code === "REPORT_PERIOD_NOT_CONFIRMED" ? "WRONG_MONTH_REMAINED" : "DATE_CONTROL_NOT_FOUND";
           const control = dateFilter() ?? periodControl;
           provenPeriod();
           return failure(code, message, { ...readinessDiagnostics(), controls: visibleControlLabels(), date: { ...date, dateControlTextAfter: control ? text(control).slice(0, 120) : null, observedUrl: location.href, popovers: popovers().map((node) => label(node).slice(0, 300)).slice(0, 3) } });
@@ -371,8 +420,20 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
         date.tableReloaded = rowSignature() !== rowsBefore;
         date.observedPeriodAfter = dateFilter() ? text(dateFilter()!).slice(0, 80) : null;
         if (!dateProof) return dateFailure("REPORT_PERIOD_NOT_CONFIRMED", "Klaviyo did not visibly confirm the requested report month after Apply.");
+        return null;
+      }
+      if (!periodFromUrl) {
+        for (;;) {
+          const failed = await applyPeriod();
+          if (!failed) break;
+          // Only an Apply that Klaviyo did not reflect is re-applied — once, inside the period budget. A missing
+          // control, or a second unreflected Apply, fails: a stale month is never captured.
+          if (failed.ok || failed.code !== "REPORT_PERIOD_NOT_CONFIRMED" || monthApplyAttempts >= 2 || Date.now() >= overallDeadline - 5_000) return failed;
+          failureReason = null;
+        }
       }
 
+      beginStage("table");
       const metricLabel = () => controlBy(/conversion metric|placed order/i).map(label).find((value) => /placed\s*order/i.test(value));
       const visibleMetricLabel = await waitUntil(metricLabel, 10_000);
       if (!visibleMetricLabel) return failure("CAMPAIGNS_METRIC_UNPROVEN", "The Campaigns listing did not visibly prove a Placed Order conversion metric.", { controls: controlBy(/conversion metric|placed order/i).map(label).slice(0, 10) });
@@ -448,12 +509,35 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
           filterBar: Array.from(document.querySelectorAll("button,[role=button],[role=combobox],[aria-haspopup]")).filter((node) => visible(node) && outsideTable(node) && text(node).length <= 30).slice(0, 25).map(describe) });
         return failure(code, message, { statusFilter });
       };
-      let menuProvedSentOnly = false;
-      if (!onlySent()) {
-        const control = await waitUntil(statusControl, 10_000);
-        statusFilter.STATUS_CONTROL_FOUND = Boolean(control);
-        if (!control) return statusFailure("TOP_CAMPAIGNS_STATUS_FILTER_NOT_FOUND", "The Campaigns Status filter was not found, so the table could not be limited to Sent campaigns.");
-        statusFilter.STATUS_TEXT_BEFORE = text(control); statusFilter.statusControl = describe(control);
+      // ---- Status = Sent readiness handshake ------------------------------------------------------------------------
+      // Klaviyo applies a filter asynchronously: the toolbar and chip re-render (the chip can vanish for a moment), the
+      // table is replaced, stale rows can show while data loads. So the page is read FRESH on every poll, and the
+      // handshake tells "still settling" (something changed recently or a loader is visible — wait) from "settled in the
+      // wrong state" (quiet for SETTLE_QUIET_MS but not Sent-only — re-apply Sent, at most MAX_STATUS_APPLICATIONS times).
+      // Success needs BOTH: the rendered rows read Sent-only identically three polls in a row with nothing loading, and
+      // the filter itself shows Sent (its chip names Sent, or its menu had exactly Sent checked). Nothing is loosened:
+      // a page that never reaches that state inside the budget still fails with the exact reason.
+      const periodSnapshot = readinessSnapshot;
+      readinessSnapshot = () => {
+        const chip = statusControl(); const table = resolveTable();
+        return { ...periodSnapshot(), observedStatus: chip ? text(chip).slice(0, 60) : null, tableReady: Boolean(table && renderedRows(table.table).length), rowCount: table ? dataRows(table.table).length : 0,
+          filterApplyAttempts: applications.length, settleDurationMs: (statusFilter.settleDurationMs as number | undefined) ?? null, rowStatuses: [...new Set(statuses())].slice(0, 6) };
+      };
+      const SETTLE_QUIET_MS = 2_000; const MAX_STATUS_APPLICATIONS = 3; const NO_DATA_QUIET_MS = 8_000; const CHIP_MISSING_MAX_MS = 8_000;
+      const chipNamesSent = (value: string | null) => Boolean(value && /\bsent\b/i.test(value) && !/\b(?:draft|scheduled|cancell?ed)\b/i.test(value));
+      const applications: Array<Record<string, unknown>> = [];
+      statusFilter.applications = applications;
+      let menuProvedSentOnly = false; let everOpened = false; let everFoundControl = false; let chipEverNamedSent = false;
+      let firstApplicationAt: number | null = null;
+      /** One application of Status = Sent, like a user: open the menu, leave only Sent checked, apply/close. Every element is re-queried. */
+      const applySent = async (): Promise<"applied" | "no-control" | "no-menu"> => {
+        const record: Record<string, unknown> = { at: Date.now() - adapterStartedAt };
+        applications.push(record); firstApplicationAt ??= Date.now();
+        const control = await waitUntil(statusControl, applications.length === 1 ? 10_000 : 3_000);
+        record.controlFound = Boolean(control);
+        if (applications.length === 1) { statusFilter.STATUS_CONTROL_FOUND = Boolean(control); if (control) { statusFilter.STATUS_TEXT_BEFORE = text(control); statusFilter.statusControl = describe(control); } }
+        if (!control) return "no-control";
+        everFoundControl = true;
         menuBaseline = new Set(statusOptions());
         const sentOption = () => statusOptions().find((option) => /^sent$/i.test(text(option)));
         // Open like a user would, confirming each way actually opened the menu before trying the next.
@@ -465,19 +549,25 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
             ["keyboard", () => { const chip = statusControl(); chip?.focus(); for (const key of ["Enter", "ArrowDown"]) chip?.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })); }],
           ];
           for (const [way, act] of ways) {
-            act(); statusFilter.STATUS_CLICKED = true; statusFilter.openedBy = way;
+            act(); statusFilter.STATUS_CLICKED = true; statusFilter.openedBy = way; record.openedBy = way;
             if (await waitUntil(() => Boolean(sentOption()), 4_000)) return true;
           }
           return false;
         };
         const opened = await openMenu();
-        statusFilter.MENU_OPENED = opened;
-        statusFilter.MENU_OPTIONS = statusOptions().map((option) => ({ ...describe(option), state: optionState(option) })).slice(0, 15);
-        statusFilter.SENT_OPTION_FOUND = Boolean(sentOption());
-        if (!opened) return statusFailure("TOP_CAMPAIGNS_STATUS_MENU_NOT_OPENED", "Clicking the Campaigns Status filter did not show its status options.");
-        statusFilter.SENT_OPTION_STATE_BEFORE = optionState(sentOption()!);
-        // Select only Sent: deselect any other checked status, then select Sent. A single-select menu may close
-        // after a choice, so it is re-opened before each further change.
+        record.menuOpened = opened;
+        if (applications.length === 1 || opened) {
+          statusFilter.MENU_OPENED = opened;
+          statusFilter.MENU_OPTIONS = statusOptions().map((option) => ({ ...describe(option), state: optionState(option) })).slice(0, 15);
+          statusFilter.SENT_OPTION_FOUND = Boolean(sentOption());
+        }
+        if (!opened) return "no-menu";
+        everOpened = true;
+        record.sentStateBefore = optionState(sentOption()!);
+        if (applications.length === 1) statusFilter.SENT_OPTION_STATE_BEFORE = record.sentStateBefore;
+        // Select only Sent: deselect any other checked status, then select Sent. A single-select menu may close after a
+        // choice, so it is re-opened before each further change. The option is re-found after every click: Klaviyo can
+        // replace the menu, and a click on a detached node registers nothing.
         const toggle = async (matcher: RegExp, wanted: boolean): Promise<boolean> => {
           if (!await openMenu()) return false;
           const option = statusOptions().find((candidate) => matcher.test(text(candidate)));
@@ -485,40 +575,124 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
           const state = optionState(option);
           if ((state === "checked") === wanted && state !== "unknown") return true;
           if (state === "unknown" && !wanted) return true;
-          const target = (option.matches("input") ? option : option.querySelector<HTMLElement>("input[type=checkbox],input[type=radio]") ?? option) as HTMLElement;
-          target.click();
-          const settled = await waitUntil(() => { const live = statusOptions().find((candidate) => matcher.test(text(candidate))); return !live || optionState(live) === (wanted ? "checked" : "unchecked") || optionState(live) === "unknown"; }, 3_000);
-          if (!settled) { pointer(target, ["pointerdown", "mousedown", "pointerup", "mouseup"]); await pause(300); }
+          const targetOf = (node: HTMLElement) => (node.matches("input") ? node : node.querySelector<HTMLElement>("input[type=checkbox],input[type=radio]") ?? node) as HTMLElement;
+          targetOf(option).click();
+          const live = () => statusOptions().find((candidate) => matcher.test(text(candidate)));
+          const settled = await waitUntil(() => { const current = live(); return !current || optionState(current) === (wanted ? "checked" : "unchecked") || optionState(current) === "unknown"; }, 3_000);
+          if (!settled) {
+            const fresh = live() ?? option;
+            pointer(targetOf(fresh), ["pointerdown", "mousedown", "pointerup", "mouseup"]); await pause(300);
+            const after = live();
+            if (after && optionState(after) !== (wanted ? "checked" : "unchecked") && optionState(after) !== "unknown") record.clickNotRegistered = true;
+          }
           return true;
         };
         for (const option of statusOptions()) if (!/^sent$/i.test(text(option)) && optionState(option) === "checked") await toggle(new RegExp(`^${text(option)}$`, "i"), false);
-        statusFilter.SENT_CLICKED = await toggle(/^sent$/i, true);
+        record.sentClicked = await toggle(/^sent$/i, true);
+        statusFilter.SENT_CLICKED = record.sentClicked;
         const menuStates = statusOptions().map((option) => [text(option), optionState(option)] as const);
-        statusFilter.menuStateAfterSelection = menuStates;
-        menuProvedSentOnly = menuStates.some(([name, state]) => /^sent$/i.test(name) && state === "checked") && menuStates.every(([name, state]) => /^sent$/i.test(name) || state !== "checked");
+        record.menuStateAfterSelection = menuStates; statusFilter.menuStateAfterSelection = menuStates;
+        const provedNow = menuStates.some(([name, state]) => /^sent$/i.test(name) && state === "checked") && menuStates.every(([name, state]) => /^sent$/i.test(name) || state !== "checked");
+        menuProvedSentOnly = provedNow || (menuProvedSentOnly && menuStates.length === 0);
         const apply = Array.from(document.querySelectorAll("button,[role=button]")).filter((node) => visible(node) && outsideTable(node)).find((node) => /^(?:apply|done|save|update|apply filters?)$/i.test(text(node))) as HTMLElement | undefined;
-        statusFilter.APPLY_REQUIRED = Boolean(apply);
-        if (apply) { apply.click(); statusFilter.APPLY_CLICKED = true; }
+        statusFilter.APPLY_REQUIRED = Boolean(apply); record.applyRequired = Boolean(apply);
+        if (apply) { apply.click(); statusFilter.APPLY_CLICKED = true; record.applyClicked = true; }
         else if (sentOption()) {
           // Close the menu the way a user would; a menu that applies on selection is already applied.
           const active = (document.activeElement ?? document.body) as HTMLElement;
           for (const target of [active, document.body]) target.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
-          statusFilter.APPLY_CLICKED = false;
+          statusFilter.APPLY_CLICKED = false; record.applyClicked = false;
         }
+        return "applied";
+      };
+      /**
+       * Brings the page to Status = Sent inside the current stage budget. Returns the UI proof, or a typed failure only
+       * once the bounded handshake has proven Sent could not be applied (or that no Sent campaign exists).
+       */
+      const ensureSentOnly = async (): Promise<{ proof: string } | { failure: CampaignsAdapterResult }> => {
+        const initiallySentOnly = Boolean(statusFilter.initiallySentOnly) && applications.length === 0;
+        const started = Date.now(); const applicationsAtStart = applications.length;
+        if (!initiallySentOnly && applications.length === 0) {
+          const outcome = await applySent();
+          if (outcome === "no-control") { failureReason = "CONTROL_NOT_FOUND"; return { failure: statusFailure("TOP_CAMPAIGNS_STATUS_FILTER_NOT_FOUND", "The Campaigns Status filter was not found, so the table could not be limited to Sent campaigns.") }; }
+        }
+        let lastSignature = ""; let lastChip: string | null | undefined; let lastChangeAt = Date.now(); let stableReads = 0; let lastLoading = false;
+        let transitions = 0; let signatureAtLastApplication = tableSignature(); let rerenderedSinceApplication = false; let chipMissingSince: number | null = null;
+        for (;;) {
+          const chip = statusControl(); const chipText = chip ? text(chip) : null;
+          const values = statuses(); const signature = tableSignature(); const busy = loading();
+          const rowsSentOnly = values.length > 0 && values.every((value) => /^sent$/i.test(value));
+          if (chipNamesSent(chipText)) chipEverNamedSent = true;
+          if (signature !== signatureAtLastApplication) rerenderedSinceApplication = true;
+          // The chip vanishes while Klaviyo re-renders its toolbar: that is settling, not a wrong state (bounded).
+          chipMissingSince = chip ? null : chipMissingSince ?? Date.now();
+          const chipStillRerendering = chipMissingSince !== null && Date.now() - chipMissingSince < CHIP_MISSING_MAX_MS;
+          if (signature !== lastSignature || chipText !== lastChip || busy !== lastLoading) {
+            if (lastChip !== undefined) transitions += 1;
+            lastChangeAt = Date.now(); lastSignature = signature; lastChip = chipText; lastLoading = busy;
+            stableReads = rowsSentOnly && !busy ? 1 : 0;
+          } else if (rowsSentOnly && !busy) stableReads += 1;
+          else stableReads = 0;
+          const uiProof = chipNamesSent(chipText) ? "status-chip-names-sent" : menuProvedSentOnly ? "menu-sent-only-checked" : initiallySentOnly && applications.length === 0 ? "table-already-sent-only" : null;
+          Object.assign(statusFilter, { settleTransitions: transitions, lastObservedChip: chipText, lastObservedLoading: busy });
+          if (stableReads >= 3 && uiProof) {
+            statusFilter.settleDurationMs = Date.now() - (firstApplicationAt ?? started);
+            return { proof: uiProof };
+          }
+          const quietFor = Date.now() - lastChangeAt;
+          const quiet = quietFor >= SETTLE_QUIET_MS && !busy && !chipStillRerendering;
+          // Sent is shown by the filter and the table has stayed empty: the month has no Sent campaign.
+          if (values.length === 0 && !busy && quietFor >= NO_DATA_QUIET_MS && (chipNamesSent(chipText) || menuProvedSentOnly)) {
+            failureReason = "NO_SENT_CAMPAIGNS";
+            return { failure: statusFailure("TOP_CAMPAIGNS_NO_DATA", "No Sent campaigns exist for the selected report month.") };
+          }
+          // Settled in a wrong state (rows not Sent-only, or the filter does not show Sent): re-apply, within limits.
+          if (quiet && !(rowsSentOnly && uiProof) && applications.length - applicationsAtStart < MAX_STATUS_APPLICATIONS && Date.now() < overallDeadline - 4_000) {
+            signatureAtLastApplication = tableSignature(); rerenderedSinceApplication = false; chipMissingSince = null;
+            await applySent();
+            lastChip = undefined; lastChangeAt = Date.now();
+            continue;
+          }
+          if (Date.now() >= overallDeadline) {
+            // Bounded handshake exhausted: name exactly what was observed.
+            if (!everFoundControl && applications.length > 0) { failureReason = "CONTROL_NOT_FOUND"; return { failure: statusFailure("TOP_CAMPAIGNS_STATUS_FILTER_NOT_FOUND", "The Campaigns Status filter was not found, so the table could not be limited to Sent campaigns.") }; }
+            if (applications.length > 0 && !everOpened) { failureReason = "MENU_NOT_OPENED"; return { failure: statusFailure("TOP_CAMPAIGNS_STATUS_MENU_NOT_OPENED", "Clicking the Campaigns Status filter did not show its status options.") }; }
+            failureReason = busy ? "STILL_LOADING"
+              : applications.some((record) => record.clickNotRegistered) && !chipNamesSent(chipText) && !menuProvedSentOnly ? "CLICK_NOT_REGISTERED"
+              : chipEverNamedSent && !chipNamesSent(chipText) && !menuProvedSentOnly ? "FILTER_REVERTED"
+              : rowsSentOnly && !uiProof ? "FILTER_UI_NOT_SENT"
+              : values.length > 0 && !rowsSentOnly && !rerenderedSinceApplication ? "TABLE_NOT_RERENDERED"
+              : values.length > 0 && !rowsSentOnly ? "NON_SENT_ROWS_REMAIN"
+              : "TIMEOUT";
+            if (values.length === 0 && !busy && (chipNamesSent(chipText) || menuProvedSentOnly)) { failureReason = "NO_SENT_CAMPAIGNS"; return { failure: statusFailure("TOP_CAMPAIGNS_NO_DATA", "No Sent campaigns exist for the selected report month.") }; }
+            return { failure: statusFailure("TOP_CAMPAIGNS_STATUS_FILTER_NOT_APPLIED", rowsSentOnly
+              ? "The rows read Sent-only, but the Status filter itself did not show a Sent-only selection."
+              : `The Campaigns table did not settle to Sent campaigns only after the Status filter was applied (${failureReason}).`) };
+          }
+          await pause(300);
+        }
+      };
+      beginStage("status");
+      const firstStatus = await ensureSentOnly();
+      if ("failure" in firstStatus) return firstStatus.failure;
+      let statusProof = firstStatus.proof;
+      // Month + Status handshake: changing a filter can make Klaviyo re-render (or restore a saved) date range. Both are
+      // re-read from the fresh page together; a drifted month is re-applied and Sent re-proven, inside their own budget.
+      beginStage("reconcile");
+      for (let round = 0; round < 2; round += 1) {
+        const monthHolds = await waitUntil(provenPeriod, 4_000);
+        if (monthHolds) break;
+        if (round === 1 || monthApplyAttempts >= 3) { failureReason = "WRONG_MONTH_REMAINED"; return failure("REPORT_PERIOD_NOT_CONFIRMED", "The Campaigns date filter no longer showed the report month after the Status filter was applied, and re-applying it did not hold."); }
+        const monthFailed = await applyPeriod();
+        if (monthFailed) return monthFailed;
+        const again = await ensureSentOnly();
+        if ("failure" in again) return again.failure;
+        statusProof = again.proof;
       }
-      // Both the filter's own state and the re-rendered rows must prove Sent-only, the rows reading identically
-      // three times in a row with nothing loading.
-      let statusStable = 0; let lastTable = "";
-      const sentOnly = await waitUntil(() => { if (loading() || !onlySent()) { statusStable = 0; return false; } const signature = tableSignature(); statusStable = signature === lastTable ? statusStable + 1 : 1; lastTable = signature; return statusStable >= 3; }, 20_000);
       const chipAfter = statusControl();
       Object.assign(statusFilter, { STATUS_TEXT_AFTER: chipAfter ? text(chipAfter) : null, VISIBLE_ROW_STATUSES_AFTER: [...new Set(statuses())], ...statusCounts() });
-      if (!sentOnly) {
-        if (statuses().length === 0) return statusFailure("TOP_CAMPAIGNS_NO_DATA", "No Sent campaigns exist for the selected report month.");
-        return statusFailure("TOP_CAMPAIGNS_STATUS_FILTER_NOT_APPLIED", "The Campaigns table did not settle to Sent campaigns only after the Status filter was applied.");
-      }
-      const chipShowsSent = Boolean(chipAfter && /\bsent\b/i.test(text(chipAfter)) && !/\b(?:draft|scheduled|cancell?ed)\b/i.test(text(chipAfter)));
-      statusFilter.uiStateProof = chipShowsSent ? "status-chip-names-sent" : menuProvedSentOnly ? "menu-sent-only-checked" : statusFilter.initiallySentOnly ? "table-already-sent-only" : null;
-      if (!statusFilter.uiStateProof) return statusFailure("TOP_CAMPAIGNS_STATUS_FILTER_NOT_APPLIED", "The rows read Sent-only, but the Status filter itself did not show a Sent-only selection.");
+      statusFilter.uiStateProof = statusProof;
+      beginStage("ranking");
       // Sort proof is the rendered Placed Order values themselves, read in table order: Klaviyo's sort arrow and
       // aria-sort have both disagreed with the rendered order in live runs (65304473, 92cc9fbc).
       let rankingMethod: CampaignsEvidence["rankingMethod"] = "complete-result-set";
@@ -627,15 +801,19 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
       const shownValues = shownRows.map((row) => parseCampaignRevenue(cellsOf(row)[selected.indexes.revenue]) ?? Number.NaN);
       const shownDescending = shownValues.every((value, index) => Number.isFinite(value) && (index === 0 || value <= shownValues[index - 1]!));
       if (!shownDescending || shownRows.length !== targetRows.length || shownRows.some((row, index) => row !== targetRows[index])) return failure("TOP_CAMPAIGNS_SORT_UNPROVEN", "The top-ranked Sent campaigns are not the first rows Klaviyo renders, so a contiguous crop would show other campaigns.", { sort: sortDiagnostics });
-      // The rendered period is re-proven from the live filter immediately before the crop is measured.
-      if (!provenPeriod()) return failure("REPORT_PERIOD_NOT_CONFIRMED", "The Campaigns date filter no longer showed the report month when the capture was prepared.");
+      // Final handshake, immediately before the crop is measured: month, Status = Sent and the account are re-read from
+      // the fresh page (a brief re-render is waited out, never accepted from a stale read).
+      if (!await waitUntil(provenPeriod, 5_000)) { failureReason = "WRONG_MONTH_REMAINED"; return failure("REPORT_PERIOD_NOT_CONFIRMED", "The Campaigns date filter no longer showed the report month when the capture was prepared."); }
+      const statusStillProven = () => onlySent() && !loading() && (statusProof !== "status-chip-names-sent" || chipNamesSent(statusControl() ? text(statusControl()!) : null));
+      if (!await waitUntil(statusStillProven, 5_000)) { failureReason = "FILTER_REVERTED"; return statusFailure("TOP_CAMPAIGNS_STATUS_FILTER_NOT_APPLIED", "The Status filter no longer showed Sent-only campaigns when the capture was prepared."); }
+      if (!accountLabels().some((value) => key(value).includes(expectedAccount))) { failureReason = "ACCOUNT_CHANGED"; return failure("CAMPAIGNS_ACCOUNT_UNPROVEN", "The Klaviyo account changed while the Campaigns capture was prepared.", { expectedClient: request.clientName, accountCandidates: accountLabels().slice(0, 10) }); }
       const metricControls = controlBy(/conversion metric|placed order/i);
       const evidenceControls = [dateFilter(), statusControl(), ...metricControls].filter((node): node is Element => Boolean(node)).map(boxOf).filter((rect) => rect.width > 1 && rect.height > 1);
       const top = Math.min(tableRect.top, ...rects.map((rect) => rect.top), ...evidenceControls.map((rect) => rect.top)); const bottom = Math.max(...rects.map((rect) => rect.bottom));
       if (!(bottom > top) || tableRect.width < 20) return failure("TARGET_LAYOUT_NOT_STABLE", "The Campaigns table crop bounds were invalid.");
       // The visible-tab capture holds only the viewport: every selected row (and the filter controls) must lie inside it.
       if (top < 0 || bottom > window.innerHeight) return failure("TOP_CAMPAIGNS_ROWS_NOT_VISIBLE", `All ${initial.length} ranked Campaigns rows and their filters must be fully visible before the capture.`, { top: Math.round(top), bottom: Math.round(bottom), viewportHeight: window.innerHeight });
-      return { ok: true, sourceUrl: `${location.origin}${location.pathname}`, observedPeriod: { ...request.period }, evidence: { accountIdentity, clientTimezone: request.clientTimezone, visibleMetricLabel, rankingMethod, eligibleRowCount: visibleEligible.length, includedRowCount: initial.length, rows: initial.map(({ domOrder: _domOrder, placedOrderValue, ...row }) => ({ ...row, status: "Sent", sendDate: campaignSendDay(row.sendDate, request.clientTimezone), placedOrderValue: placedOrderValue! })) }, targetRect: { x: tableRect.left, y: top, width: tableRect.width, height: bottom - top, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, availableRowCount: visibleEligible.length, includedRowCount: initial.length, periodProof: { ...periodProof }, ranking: { sort: sortDiagnostics, completeness, pagination } } };
+      return { ok: true, sourceUrl: `${location.origin}${location.pathname}`, observedPeriod: { ...request.period }, evidence: { accountIdentity, clientTimezone: request.clientTimezone, visibleMetricLabel, rankingMethod, eligibleRowCount: visibleEligible.length, includedRowCount: initial.length, rows: initial.map(({ domOrder: _domOrder, placedOrderValue, ...row }) => ({ ...row, status: "Sent", sendDate: campaignSendDay(row.sendDate, request.clientTimezone), placedOrderValue: placedOrderValue! })) }, targetRect: { x: tableRect.left, y: top, width: tableRect.width, height: bottom - top, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, availableRowCount: visibleEligible.length, includedRowCount: initial.length, periodProof: { ...periodProof }, ranking: { sort: sortDiagnostics, completeness, pagination, readiness: (() => { try { return { ...readinessSnapshot(), finalFailureReason: null }; } catch { return null; } })() } } };
     })();
     return JSON.parse(JSON.stringify(result)) as CampaignsAdapterResult;
   } catch (error) {

@@ -4,7 +4,7 @@ import { chromeErrorMessage, isChromeOperationTimeout, withTimeout } from "../..
 import { recoveryRequests, waitForSettledTab, type AttemptRecovery } from "../../lib/chrome/settle-tab.js";
 import { injectionFailureDiagnostics, type InjectionResultLike } from "../../lib/chrome/injection-diagnostics.js";
 import { ChromeSessionKlaviyoActiveTabGrantStore, activeTabGrantFailureMessage, type ActiveTabGrantFailureCode, type KlaviyoActiveTabGrantStore, verifyKlaviyoActiveTabGrant } from "./active-tab-grant.js";
-import { prepareCampaignsCaptureDocument, type CampaignsAdapterResult, type CampaignsCaptureRequest, type CampaignsEvidence, type CampaignsFailureCode, type CampaignTargetBounds } from "./campaigns-capture.js";
+import { CAMPAIGNS_ADAPTER_BUDGET_MS, prepareCampaignsCaptureDocument, type CampaignsAdapterResult, type CampaignsCaptureRequest, type CampaignsEvidence, type CampaignsFailureCode, type CampaignTargetBounds } from "./campaigns-capture.js";
 
 export type CampaignsPreparation =
   | { kind: "ready"; sourceTabId: number; windowId: number; detectedPeriod: string; observedPeriod: { startDate: string; endDate: string }; target: CampaignTargetBounds; evidence: CampaignsEvidence }
@@ -41,7 +41,7 @@ export class ChromeCampaignsCaptureNavigation implements CampaignsCaptureNavigat
       if (recoveryRequests(recovery, "settle-before-inject")) await waitForSettledTab(tabs, grant.grant.grantedTabId);
       injection = { tabId: grant.grant.grantedTabId, urlBefore: tab.url ?? null };
       await injectPeriodEntry(scripting, grant.grant.grantedTabId);
-      const results = await withTimeout(() => scripting.executeScript<unknown>({ target: { tabId: grant.grant.grantedTabId, frameIds: [0] }, func: prepareCampaignsCaptureDocument, args: [request] }), "preparing the Klaviyo Campaigns listing", Math.max(this.timeoutMs, 60_000));
+      const results = await withTimeout(() => scripting.executeScript<unknown>({ target: { tabId: grant.grant.grantedTabId, frameIds: [0] }, func: prepareCampaignsCaptureDocument, args: [request] }), "preparing the Klaviyo Campaigns listing", Math.max(this.timeoutMs, CAMPAIGNS_ADAPTER_BUDGET_MS + 10_000));
       const main = results.find((result) => result.frameId === 0) ?? results[0];
       const describe = (found: InjectionResultLike | null) => injectionFailureDiagnostics({ section: "top_campaigns", scripting: scripting as never, tabs: tabs as never, tabId: grant.grant.grantedTabId, urlBefore: tab.url ?? null, results, main: found, failureStage: "SCRIPT_RESULT" });
       if (!main) return { kind: "failed", code: "SCRIPT_RESULT_EMPTY", message: "The Campaigns helper returned no result.", diagnostics: { injection: await describe(null) } };

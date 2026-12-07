@@ -8,7 +8,7 @@ import { configuredAutomaticCaptureUrl } from "../screenshot-capture/capture-sou
 import { mapViewportCropToImage } from "../screenshot-capture/crop-geometry.js";
 import type { BusinessReviewTargetBounds } from "../klaviyo-navigation/business-review-capture.js";
 import type { DashboardTargetBounds } from "../klaviyo-navigation/dashboard-capture.js";
-import { TOP_CAMPAIGN_ROW_COUNT } from "../klaviyo-navigation/campaigns-capture.js";
+import { CAMPAIGNS_ADAPTER_BUDGET_MS, TOP_CAMPAIGN_ROW_COUNT } from "../klaviyo-navigation/campaigns-capture.js";
 import { classifyFailure, recoveryPlan, type RecoveryAction } from "./recovery-policy.js";
 import { BackNavigation } from "../navigation/BackNavigation.js";
 
@@ -384,13 +384,16 @@ export function LocalAutomaticAcceptanceRun({ api, report, targets, plan, servic
 }
 
 type TerminalAutoCaptureState = Extract<AutoCaptureState, { stage: "review_ready" | "failed" }>;
+/** How long a section may stay preparing/capturing. Top Campaigns gets its adapter's own bounded budget plus navigation. */
+export function settleLimitMs(type: ScreenshotType): number { return type === "top_campaigns" ? CAMPAIGNS_ADAPTER_BUDGET_MS + 50_000 : 120_000; }
 async function settleState(service: AutoCaptureService, request: ExecutiveSummaryAutoCaptureRequest, initial: AutoCaptureState, onStage: (stage: AutoCaptureState["stage"]) => void = () => undefined): Promise<TerminalAutoCaptureState> {
-  let state = initial; const deadline = Date.now() + 120_000; onStage(state.stage);
+  const limitMs = settleLimitMs(request.screenshotType);
+  let state = initial; const deadline = Date.now() + limitMs; onStage(state.stage);
   while ((state.stage === "preparing" || state.stage === "capturing") && Date.now() < deadline) {
     await new Promise((resolve) => window.setTimeout(resolve, 250));
     state = await service.get(request) ?? state; onStage(state.stage);
   }
-  if (state.stage === "preparing" || state.stage === "capturing") return { request, stage: "failed", code: "CAPTURE_TIMEOUT", message: "The semantic reporting view did not finish within 120 seconds." };
+  if (state.stage === "preparing" || state.stage === "capturing") return { request, stage: "failed", code: "CAPTURE_TIMEOUT", message: `The semantic reporting view did not finish within ${limitMs / 1000} seconds.` };
   return state as TerminalAutoCaptureState;
 }
 function exactPeriod(state: Extract<AutoCaptureState, { stage: "review_ready" }>, report: ReportDraft, type: ScreenshotType): boolean {

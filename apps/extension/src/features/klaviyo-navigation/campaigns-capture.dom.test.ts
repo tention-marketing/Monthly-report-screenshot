@@ -364,8 +364,11 @@ describe("Campaigns adapter as Chrome injects it", () => {
         const body = document.querySelector("tbody")!;
         if (!Array.from(body.children).some((row) => row.children[1]!.textContent === "Canceled")) body.insertAdjacentHTML("afterbegin", `<tr><td>Canceled promo</td><td>Canceled</td><td>Email</td><td>Aug 20, 2026 10:00 AM</td><td>—</td><td>—</td><td>—</td></tr>`);
       }, 600), { signal: documentListeners.signal });
-      const outcome = await asChromeInjects()(request);
-      expect(outcome).toMatchObject({ ok: false, code: "TOP_CAMPAIGNS_STATUS_FILTER_NOT_APPLIED" });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "requestAnimationFrame"] });
+      let outcome: CampaignsAdapterResult;
+      try { const result = asChromeInjects()(request); await vi.advanceTimersByTimeAsync(250_000); outcome = await result; } finally { vi.useRealTimers(); }
+      // Sent is re-applied within the bounded handshake, but a Canceled row that keeps coming back is a genuine failure.
+      expect(outcome).toMatchObject({ ok: false, code: "TOP_CAMPAIGNS_STATUS_FILTER_NOT_APPLIED", diagnostics: { topCampaigns: { finalFailureReason: "NON_SENT_ROWS_REMAIN", observedStatus: "Status: Sent", filterApplyAttempts: 3 } } });
     });
 
     /**
@@ -418,8 +421,10 @@ describe("Campaigns adapter as Chrome injects it", () => {
 
     it("records every Status step and fails with an exact code when the menu never opens", async () => {
       campaignsPage(mixedRows); checkboxStatusFilter({ opens: false });
-      const outcome = await asChromeInjects()(request);
-      expect(outcome).toMatchObject({ ok: false, code: "TOP_CAMPAIGNS_STATUS_MENU_NOT_OPENED", diagnostics: { statusFilter: {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "requestAnimationFrame"] });
+      let outcome: CampaignsAdapterResult;
+      try { const result = asChromeInjects()(request); await vi.advanceTimersByTimeAsync(250_000); outcome = await result; } finally { vi.useRealTimers(); }
+      expect(outcome).toMatchObject({ ok: false, code: "TOP_CAMPAIGNS_STATUS_MENU_NOT_OPENED", diagnostics: { topCampaigns: { finalFailureReason: "MENU_NOT_OPENED" }, statusFilter: {
         STATUS_CONTROL_FOUND: true, STATUS_TEXT_BEFORE: "Status", STATUS_CLICKED: true, MENU_OPENED: false, SENT_OPTION_FOUND: false,
         SENT_ROWS: 3, CANCELLED_ROWS: 1, DRAFT_ROWS: 1, SCHEDULED_ROWS: 0, EXACT_FAILURE_CODE: "TOP_CAMPAIGNS_STATUS_MENU_NOT_OPENED",
       } } });
@@ -541,8 +546,9 @@ describe("Campaigns adapter as Chrome injects it", () => {
     try {
       liveDatePicker("inputs", false);
       const result = asChromeInjects()(request);
-      await vi.advanceTimersByTimeAsync(40_000);
-      await expect(result).resolves.toMatchObject({ ok: false, code: "REPORT_PERIOD_NOT_CONFIRMED", diagnostics: { date: {
+      // An Apply Klaviyo does not reflect is re-applied once inside the period budget, then fails closed.
+      await vi.advanceTimersByTimeAsync(120_000);
+      await expect(result).resolves.toMatchObject({ ok: false, code: "REPORT_PERIOD_NOT_CONFIRMED", diagnostics: { topCampaigns: { monthApplyAttempts: 2, finalFailureReason: "WRONG_MONTH_REMAINED", observedMonth: "Last 30 days" }, date: {
         dateControlFound: true, dateControlTextBefore: "Last 30 days", dateDialogOpened: true, datePickerStructure: { kind: "inputs" },
         startValueAttempted: "2026-08-01", endValueAttempted: "2026-08-31", applyFound: true, applyClicked: true, dateControlTextAfter: "Last 30 days", observedPeriodAfter: "Last 30 days",
       }, periodProof: { expectedStart: "2026-08-01", expectedEnd: "2026-08-31", visiblePeriodText: "Last 30 days", parsedStart: null, parsedEnd: null, periodControlRequeried: true, periodMatch: false } } });
