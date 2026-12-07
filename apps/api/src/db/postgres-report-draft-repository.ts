@@ -10,7 +10,7 @@ import {
 // PostgreSQL DATE is a business calendar date, so never parse it through the machine timezone.
 types.setTypeParser(1082, (value) => value);
 
-interface DraftRow extends QueryResultRow {
+export interface DraftRow extends QueryResultRow {
   id: string; client_id: string; client_name: string; client_timezone: string; client_currency: string | null;
   report_year: number; report_month: number; period_start: string | Date; period_end: string | Date;
   previous_period_start: string | Date; previous_period_end: string | Date; status: ReportDraft["status"];
@@ -25,7 +25,7 @@ interface HistoryRow extends QueryResultRow {
   from_status: ReportLifecycleEvent["fromStatus"]; to_status: ReportLifecycleEvent["toStatus"];
   report_version: number; created_at: string | Date; metadata: unknown;
 }
-interface ArtifactRow extends QueryResultRow {
+export interface ArtifactRow extends QueryResultRow {
   id: string; report_id: string; storage_key: string; mime_type: string; byte_size: number;
   sha256: string; source_fingerprint: string; template_version: string; generated_at: string | Date; drive_delivery?: unknown; google_doc?: unknown;
 }
@@ -305,7 +305,7 @@ function draftValues(draft: ReportDraft): unknown[] {
   ];
 }
 
-function parseDraftRow(row: DraftRow): ReportDraft {
+export function parseDraftRow(row: DraftRow): ReportDraft {
   const result = reportDraftSchema.safeParse({
     id: row.id, client: { id: row.client_id, name: row.client_name, timezone: row.client_timezone, currency: row.client_currency?.trim() ?? null, ...clientSnapshot(row.client_setup_snapshot) },
     reportMonth: { year: row.report_year, month: row.report_month },
@@ -333,7 +333,7 @@ function parseHistoryRow(row: HistoryRow): ReportLifecycleEvent {
   if (!result.success) throw new ReportPersistenceError("PERSISTENCE_DATA_INVALID", `Persisted lifecycle history failed schema validation: ${result.error.message}`);
   return result.data;
 }
-function parseArtifactRow(row: ArtifactRow): ReportPdfArtifact {
+export function parseArtifactRow(row: ArtifactRow): ReportPdfArtifact {
   const result = reportPdfArtifactSchema.safeParse({
     id: row.id, reportId: row.report_id, storageKey: row.storage_key, mimeType: row.mime_type,
     byteSize: row.byte_size, sha256: row.sha256.trim(), sourceFingerprint: row.source_fingerprint.trim(),

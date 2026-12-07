@@ -127,6 +127,16 @@ export function createApiClient(options: ApiClientOptions) {
       if (!parsed.success || parsed.data.reportId !== reportId || parsed.data.clientId !== clientId) throw new ApiError("REPORT_DELETE_ACK_MISMATCH", "The backend did not confirm deletion of this report.", 200, body);
       return { reportId: parsed.data.reportId, driveFilesRetained: parsed.data.driveFilesRetained };
     },
+    /**
+     * Deletes one client (by its stable ID) and every report record that belongs only to it, atomically. Google Drive
+     * files and Google Docs are never deleted. Returns the IDs of the deleted reports so every list can drop them.
+     */
+    async deleteClient(clientId: string): Promise<{ clientId: string; reportIds: string[]; driveFilesRetained: number }> {
+      const body = await requestJson(request, `${baseUrl}/api/v1/clients/${encodeURIComponent(clientId)}`, { method: "DELETE" });
+      const parsed = z.object({ deleted: z.literal(true), clientId: z.string(), reportIds: z.array(z.string()), reportsDeleted: z.number().int().min(0), driveFilesDeleted: z.literal(false), driveFilesRetained: z.number().int().min(0) }).safeParse(body);
+      if (!parsed.success || parsed.data.clientId !== clientId || parsed.data.reportIds.length !== parsed.data.reportsDeleted) throw new ApiError("CLIENT_DELETE_ACK_MISMATCH", "The backend did not confirm deletion of this client.", 200, body);
+      return { clientId: parsed.data.clientId, reportIds: parsed.data.reportIds, driveFilesRetained: parsed.data.driveFilesRetained };
+    },
     async listReportDrafts(filters: ReportDraftFilters = {}): Promise<ReportDraft[]> {
       const query = new URLSearchParams();
       if (filters.clientId !== undefined) query.set("clientId", filters.clientId);

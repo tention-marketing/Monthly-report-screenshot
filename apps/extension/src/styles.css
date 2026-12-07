@@ -79,6 +79,7 @@ legend { padding: 0 5px; font-size: 13px; font-weight: 800; }
 .actions button.primary:disabled { color: #fff; background: #1e6148; }
 .danger { padding: 8px 10px; border: 1px solid #c53a32; border-radius: 8px; color: #a62b21; background: #fff; font-weight: 800; }
 .danger:disabled { color: #a62b21; background: #fff; }
+.actions button.danger { border-color: #c53a32; color: #a62b21; }
 .actions button.danger-solid { border-color: #a62b21; color: #fff; background: #a62b21; }
 .actions button.danger-solid:disabled { opacity: 0.6; }
 .delete-confirmation { margin-top: 12px; }

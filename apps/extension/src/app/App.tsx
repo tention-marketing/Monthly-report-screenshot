@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, type ApiClient, type DevelopmentReviewPdfStatus, type ReportMutationEvent } from "@tention/api-client";
 import { extensionApiBaseUrl } from "../lib/api/client.js";
 import {
-  automaticCaptureTypesForSections, finalGenerationDataBlockers, isAcceptedCapture, isValidIanaTimeZone, klaviyoAccountDisplayName, reportCover,
+  automaticCaptureTypesForSections, finalGenerationDataBlockers, isAcceptedCapture, isValidIanaTimeZone, klaviyoAccountDisplayName, reportCover, screenshotTypeSchema,
   type ClientReportTargets, type ClientSetupSummary, type FinalGenerationBlocker, type ClientReportTargetsInput, type ReportDraft, type ReportPdfArtifact, type ReportReadiness, type ReportValidationState,
 } from "@tention/report-schema";
 import { buildReportChecklist } from "../features/report-checklist/checklist.js";
@@ -20,7 +20,7 @@ import {
   formatCalendarRange, formatReportMonth, toMonthValue,
 } from "../lib/dates/month-options.js";
 import { ClientTargetEditor, supportedTimeZones, targetInput } from "../features/clients/client-targets.js";
-import { ClientsWorkspace, missingItemLabel, type ClientSetupDiscovery, type ReportSync } from "../features/clients/ClientsWorkspace.js";
+import { ClientsWorkspace, missingItemLabel, type ClientSetupDiscovery, type DeletedClient, type ReportSync } from "../features/clients/ClientsWorkspace.js";
 import type { ConversionMetricSourceResult, DeliverabilitySourceRequest, DeliverabilitySourceResult } from "../features/klaviyo-navigation/client-setup-sources.js";
 import { discoverBusinessReview, discoverSubscriberGrowthSource, getSessionStorageUsage, reportSubscriberGrowthSourcePersisted, takeConversionMetricSource, verifyDeliverabilitySource, watchVerifiedConversionMetricSource, watchVerifiedSubscriberGrowthSource } from "../features/automatic-capture/auto-capture-service.js";
 import type { SubscriberGrowthDiscoveryResult } from "../features/klaviyo-navigation/subscriber-growth-source-setup.js";
@@ -126,6 +126,34 @@ export function App({ api, captureService = unavailableCaptureService, navigatio
     setError(null);
     await reloadRecent();
   }, [reloadRecent]);
+  /**
+   * Delete Client: every report of that client disappears from Recent Reports and every client page, an open report of
+   * that client closes, and per-report panel state (active report, pending capture section, Klaviyo URL, automatic
+   * capture states held by the service worker) is cleared, so nothing of the deleted client can be restored or resumed.
+   */
+  const reconcileRemovedClient = useCallback(async (deleted: DeletedClient) => {
+    const removed = new Set(deleted.reportIds);
+    const belongs = (item: ReportDraft) => removed.has(item.id) || item.client.id === deleted.clientId;
+    for (const item of [...recentRef.current, ...(reportRef.current ? [reportRef.current] : [])]) if (belongs(item)) removed.add(item.id);
+    setRecent((items) => items.filter((item) => !belongs(item)));
+    setReportSync((current) => ({ revision: current.revision + 1, removedIds: [...new Set([...current.removedIds, ...removed])] }));
+    const activeReportId = readSessionValue(ACTIVE_REPORT_STORAGE_KEY);
+    if (activeReportId && removed.has(activeReportId)) writeSessionValue(ACTIVE_REPORT_STORAGE_KEY, null);
+    if (reportRef.current && belongs(reportRef.current)) setReport(null);
+    setReturnToClientId((current) => current === deleted.clientId ? null : current);
+    setAutoStartReportId((current) => current && removed.has(current) ? null : current);
+    setDeleteTarget((current) => current && belongs(current) ? null : current);
+    setError(null); setNotice(null);
+    for (const reportId of removed) {
+      writeSessionValue(pendingCaptureStorageKey(reportId), null);
+      saveKlaviyoAccountUrl(reportId, "");
+    }
+    // Best effort: a state the service worker cannot clear refers to a report that no longer exists and cannot save.
+    await Promise.all([...removed].flatMap((reportId) => screenshotTypeSchema.options.map((screenshotType) => automaticCaptureService.clear({ reportId, screenshotType }).catch(() => undefined))));
+    await reloadRecent();
+    // A list request that started before the delete must not bring the deleted client's reports back.
+    setRecent((items) => items.filter((item) => !belongs(item)));
+  }, [automaticCaptureService, reloadRecent]);
 
   const connect = useCallback(async () => {
     setConnection("checking"); setError(null);
@@ -193,23 +221,23 @@ export function App({ api, captureService = unavailableCaptureService, navigatio
     {error && <p role="alert" className="notice error-notice">{error}</p>}
     {loadingReport ? <p className="loading">Loading report…</p> : report
       ? <ReportDetail api={api} captureService={captureService} navigationService={navigationService} automaticCaptureService={automaticCaptureService} discoverBusinessReviewSource={discoverBusinessReviewSource} subscriberGrowthSource={subscriberGrowthSource} watchToolbarClick={watchToolbarClick} report={report} autoStart={autoStartReportId === report.id} onAutoStarted={() => setAutoStartReportId(null)} onReport={(updated) => { setReport(updated); writeSessionValue(ACTIVE_REPORT_STORAGE_KEY, updated.id); }} onStartNew={startNewReport} onRequestDelete={requestReportDeletion} />
-      : <Home api={api} connected={connection === "connected"} recent={recent} notice={notice} now={now} discovery={discovery} reportSync={reportSync} returnToClientId={returnToClientId} onReportDeleted={(deleted) => { setNotice(null); void reconcileRemovedReport(deleted.id, deleted.client.id); }} onCreated={(created, options) => { if (options.autoStart) setAutoStartReportId(created.id); setReport(created); writeSessionValue(ACTIVE_REPORT_STORAGE_KEY, created.id); setRecent((items) => [created, ...items.filter((item) => item.id !== created.id)]); }} onOpen={openReport} onRequestDelete={requestReportDeletion} />}
+      : <Home api={api} connected={connection === "connected"} recent={recent} notice={notice} now={now} discovery={discovery} reportSync={reportSync} returnToClientId={returnToClientId} onReportDeleted={(deleted) => { setNotice(null); void reconcileRemovedReport(deleted.id, deleted.client.id); }} onClientDeleted={(deleted) => void reconcileRemovedClient(deleted)} onCreated={(created, options) => { if (options.autoStart) setAutoStartReportId(created.id); setReport(created); writeSessionValue(ACTIVE_REPORT_STORAGE_KEY, created.id); setRecent((items) => [created, ...items.filter((item) => item.id !== created.id)]); }} onOpen={openReport} onRequestDelete={requestReportDeletion} />}
     {deleteTarget && <ReportDeleteDialog report={deleteTarget} confirmation={deleteConfirmation} busy={deleteBusy} error={deleteError} onConfirmation={setDeleteConfirmation} onCancel={cancelReportDeletion} onDelete={() => void deleteReport()} />}
   </div>;
 }
 
 interface HomeProps {
   api: ApiClient; connected: boolean; recent: ReportDraft[]; now: () => Date; discovery: ClientSetupDiscovery;
-  notice: string | null; reportSync: ReportSync; returnToClientId: string | null; onReportDeleted(report: ReportDraft): void;
+  notice: string | null; reportSync: ReportSync; returnToClientId: string | null; onReportDeleted(report: ReportDraft): void; onClientDeleted(deleted: DeletedClient): void;
   onCreated(report: ReportDraft, options: { autoStart: boolean }): void; onOpen(id: string): void; onRequestDelete(report: ReportDraft): void;
 }
 
 /** Phase 1 (client setup) and phase 2 (monthly reports) start from the client list; recent reports stay one click away. */
-function Home({ api, connected, recent, notice, now, discovery, reportSync, returnToClientId, onReportDeleted, onCreated, onOpen, onRequestDelete }: HomeProps) {
+function Home({ api, connected, recent, notice, now, discovery, reportSync, returnToClientId, onReportDeleted, onClientDeleted, onCreated, onOpen, onRequestDelete }: HomeProps) {
   return <main>
     {notice && <p role="status" className="notice success-notice">{notice}</p>}
-    <ClientsWorkspace api={api} connected={connected} now={now} discovery={discovery} initialClientId={returnToClientId} reportSync={reportSync} onReportDeleted={onReportDeleted} onReportCreated={onCreated} onOpenReport={onOpen} />
-    <RecentReports reports={recent} onOpen={onOpen} onRequestDelete={onRequestDelete} />
+    <ClientsWorkspace api={api} connected={connected} now={now} discovery={discovery} initialClientId={returnToClientId} reportSync={reportSync} onReportDeleted={onReportDeleted} onClientDeleted={onClientDeleted} onReportCreated={onCreated} onOpenReport={onOpen} />
+    <RecentReports reports={recent.filter(({ id }) => !reportSync.removedIds.includes(id))} onOpen={onOpen} onRequestDelete={onRequestDelete} />
   </main>;
 }
 

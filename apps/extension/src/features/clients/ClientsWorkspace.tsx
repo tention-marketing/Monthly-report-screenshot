@@ -46,6 +46,9 @@ type View = { kind: "list" } | { kind: "add" } | { kind: "setup"; clientId: stri
 export interface ReportSync { revision: number; removedIds: readonly string[] }
 const NO_REPORT_SYNC: ReportSync = { revision: 0, removedIds: [] };
 
+/** What Delete Client removed, as the API confirmed it. */
+export interface DeletedClient { clientId: string; name: string; reportIds: readonly string[]; driveFilesRetained: number }
+
 export interface ClientsWorkspaceProps {
   api: ApiClient; connected: boolean; now: () => Date; discovery: ClientSetupDiscovery;
   /** Opens on this client's page (e.g. returning from a report that no longer exists). */
@@ -53,31 +56,47 @@ export interface ClientsWorkspaceProps {
   reportSync?: ReportSync;
   /** A report was deleted from a client's Reports list: the app reconciles every other report list. */
   onReportDeleted?(report: ReportDraft): void;
+  /** A client and all its reports were deleted: the app drops them from every list and clears any state that refers to them. */
+  onClientDeleted?(deleted: DeletedClient): void;
   /** A report was created; `autoStart` asks the report screen to start the automatic capture. */
   onReportCreated(report: ReportDraft, options: { autoStart: boolean }): void;
   onOpenReport(id: string): void;
 }
 
-export function ClientsWorkspace({ api, connected, now, discovery, initialClientId = null, reportSync = NO_REPORT_SYNC, onReportDeleted, onReportCreated, onOpenReport }: ClientsWorkspaceProps) {
+export function ClientsWorkspace({ api, connected, now, discovery, initialClientId = null, reportSync = NO_REPORT_SYNC, onReportDeleted, onClientDeleted, onReportCreated, onOpenReport }: ClientsWorkspaceProps) {
   const [view, setView] = useState<View>(initialClientId ? { kind: "detail", clientId: initialClientId } : { kind: "list" });
-  const [setups, setSetups] = useState<ClientSetupSummary[] | null>(null);
+  const [loadedSetups, setSetups] = useState<ClientSetupSummary[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  // Clients deleted in this panel never show again, even if a list request that started before the delete answers
+  // late. A client added again under the same ID is removed from this set.
+  const [deletedClientIds, setDeletedClientIds] = useState<readonly string[]>([]);
+  const setups = loadedSetups && loadedSetups.filter(({ clientId }) => !deletedClientIds.includes(clientId));
+  const [clientNotice, setClientNotice] = useState<string | null>(null);
   const reload = useCallback(async () => {
     if (!connected) return;
     try { setSetups(await api.listClientSetups()); setLoadError(null); }
     catch { setLoadError("Clients could not be loaded."); setSetups([]); }
   }, [api, connected]);
   useEffect(() => { void reload(); }, [reload]);
-  const back = () => { setView({ kind: "list" }); void reload(); };
+  const back = () => { setClientNotice(null); setView({ kind: "list" }); void reload(); };
+  const clientDeleted = (deleted: DeletedClient) => {
+    setDeletedClientIds((current) => current.includes(deleted.clientId) ? current : [...current, deleted.clientId]);
+    setSetups((current) => current && current.filter(({ clientId }) => clientId !== deleted.clientId));
+    setClientNotice(`${deleted.name} deleted.${deleted.driveFilesRetained ? " Google Drive files were not deleted." : ""}`);
+    setView({ kind: "list" });
+    onClientDeleted?.(deleted);
+    void reload();
+  };
 
-  if (view.kind === "add") return <AddClient api={api} onCancel={back} onAdded={(summary) => { void reload(); setView({ kind: "setup", clientId: summary.clientId }); }} onOpenExisting={(clientId) => setView({ kind: "detail", clientId })} />;
+  if (view.kind === "add") return <AddClient api={api} onCancel={back} onAdded={(summary) => { setDeletedClientIds((current) => current.filter((clientId) => clientId !== summary.clientId)); setClientNotice(null); void reload(); setView({ kind: "setup", clientId: summary.clientId }); }} onOpenExisting={(clientId) => setView({ kind: "detail", clientId })} />;
   if (view.kind === "setup") return <ClientSetup api={api} clientId={view.clientId} discovery={discovery} advancedOpen={view.advanced ?? false} onBack={() => setView({ kind: "detail", clientId: view.clientId })} onCreateReport={() => setView({ kind: "create", clientId: view.clientId })} />;
-  if (view.kind === "detail") return <ClientDetail api={api} clientId={view.clientId} now={now} reportSync={reportSync} onReportDeleted={onReportDeleted} onBack={back} onEdit={() => setView({ kind: "setup", clientId: view.clientId })} onAdvanced={() => setView({ kind: "setup", clientId: view.clientId, advanced: true })} onCreateReport={() => setView({ kind: "create", clientId: view.clientId })} onOpenReport={onOpenReport} />;
+  if (view.kind === "detail") return <ClientDetail api={api} clientId={view.clientId} now={now} reportSync={reportSync} onReportDeleted={onReportDeleted} onClientDeleted={clientDeleted} onBack={back} onEdit={() => setView({ kind: "setup", clientId: view.clientId })} onAdvanced={() => setView({ kind: "setup", clientId: view.clientId, advanced: true })} onCreateReport={() => setView({ kind: "create", clientId: view.clientId })} onOpenReport={onOpenReport} />;
   if (view.kind === "create") return <CreateMonthlyReport api={api} clientId={view.clientId} now={now} onBack={() => setView({ kind: "detail", clientId: view.clientId })} onCreated={(report) => onReportCreated(report, { autoStart: true })} onOpenReport={onOpenReport} />;
 
   return <section className="card" aria-label="Clients">
     <div className="section-heading"><div><p className="kicker">Tention Reports</p><h1>Clients</h1></div></div>
     {loadError && <p role="alert" className="field-error">{loadError}</p>}
+    {clientNotice && <p role="status" className="notice success-notice">{clientNotice}</p>}
     {setups === null ? <p className="support-copy">{connected ? "Loading clients…" : "Connect to the reporting API to load clients."}</p>
       : setups.length === 0 ? <p className="empty">No clients yet. Add a client to set it up once; monthly reports reuse that setup.</p>
         : <ul className="client-list">{setups.map((setup) => <li key={setup.clientId}><button className="client-row" onClick={() => setView({ kind: "detail", clientId: setup.clientId })} aria-label={`${setup.name} ${STATUS_LABEL[setup.status]}`}>
@@ -479,7 +498,7 @@ function ClientSetup({ api, clientId, discovery, advancedOpen, onBack, onCreateR
   </main>;
 }
 
-function ClientDetail({ api, clientId, now, reportSync, onReportDeleted, onBack, onEdit, onAdvanced, onCreateReport, onOpenReport }: { api: ApiClient; clientId: string; now: () => Date; reportSync: ReportSync; onReportDeleted?: ((report: ReportDraft) => void) | undefined; onBack(): void; onEdit(): void; onAdvanced(): void; onCreateReport(): void; onOpenReport(id: string): void }) {
+function ClientDetail({ api, clientId, now, reportSync, onReportDeleted, onClientDeleted, onBack, onEdit, onAdvanced, onCreateReport, onOpenReport }: { api: ApiClient; clientId: string; now: () => Date; reportSync: ReportSync; onReportDeleted?: ((report: ReportDraft) => void) | undefined; onClientDeleted(deleted: DeletedClient): void; onBack(): void; onEdit(): void; onAdvanced(): void; onCreateReport(): void; onOpenReport(id: string): void }) {
   const [summary, setSummary] = useState<ClientSetupSummary | null>(null);
   const [loadedReports, setReports] = useState<ReportDraft[]>([]);
   // A report removed anywhere in the panel never shows here, even before this page's refetch answers.
@@ -490,6 +509,10 @@ function ClientDetail({ api, clientId, now, reportSync, onReportDeleted, onBack,
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [deleteNotice, setDeleteNotice] = useState<string | null>(null);
+  // Delete Client: the whole client and all its reports, confirmed in its own dialog; separate from Delete Report.
+  const [confirmingClientDelete, setConfirmingClientDelete] = useState(false);
+  const [deletingClient, setDeletingClient] = useState(false);
+  const [clientDeleteError, setClientDeleteError] = useState<string | null>(null);
   useEffect(() => {
     let active = true;
     void Promise.all([api.getClientSetup(clientId), api.listReportDrafts({ clientId })])
@@ -505,7 +528,7 @@ function ClientDetail({ api, clientId, now, reportSync, onReportDeleted, onBack,
     return () => { active = false; };
   }, [api, clientId, reportSync.revision]);
   const requestDelete = (report: ReportDraft) => {
-    setDeleteNotice(null);
+    setDeleteNotice(null); setConfirmingClientDelete(false);
     if (report.status === "generating") { setPendingDelete(null); setDeleteError(DELETE_BLOCKED_GENERATING); return; }
     setDeleteError(null); setPendingDelete(report);
   };
@@ -532,6 +555,26 @@ function ClientDetail({ api, clientId, now, reportSync, onReportDeleted, onBack,
         : `${label} report could not be deleted.`);
       if (code === "REPORT_NOT_FOUND") { setReports((current) => current.filter((item) => item.id !== report.id)); onReportDeleted?.(report); }
     } finally { setDeleting(false); }
+  };
+  const confirmClientDelete = async () => {
+    if (!summary || deletingClient) return;
+    setDeletingClient(true); setClientDeleteError(null);
+    try {
+      // Scoped by the stable client ID of this page, never by its display name.
+      const result = await api.deleteClient(summary.clientId);
+      setConfirmingClientDelete(false);
+      onClientDeleted({ clientId: result.clientId, name: summary.name, reportIds: result.reportIds, driveFilesRetained: result.driveFilesRetained });
+    } catch (caught) {
+      const code = caught instanceof Error && "code" in caught ? String((caught as { code: unknown }).code) : "";
+      setConfirmingClientDelete(false);
+      if (code === "CLIENT_NOT_FOUND") {
+        // Already gone (deleted elsewhere): reconcile exactly as a successful delete of a client with these reports.
+        onClientDeleted({ clientId: summary.clientId, name: summary.name, reportIds: loadedReports.map(({ id }) => id), driveFilesRetained: 0 });
+        return;
+      }
+      setClientDeleteError(code === "CLIENT_DELETE_BLOCKED_GENERATING" ? "A report for this client is currently generating. Try again after generation finishes. Nothing was deleted."
+        : `${summary.name} could not be deleted. Nothing was deleted.`);
+    } finally { setDeletingClient(false); }
   };
   if (!summary) return <section className="card"><button className="text-button" onClick={onBack}>← Clients</button>{error ? <p role="alert" className="field-error">{error}</p> : <p className="loading">Loading client…</p>}</section>;
   const profile = summary.setup.profile;
@@ -561,7 +604,16 @@ function ClientDetail({ api, clientId, now, reportSync, onReportDeleted, onBack,
         <button className="primary" disabled={!ready} onClick={onCreateReport}>Create New Report</button>
         <button onClick={onEdit}>{ready ? "Edit Client Setup" : "Continue Client Setup"}</button>
         <button onClick={onAdvanced}>Advanced / Debug</button>
+        <button className="danger" disabled={deletingClient} onClick={() => { setClientDeleteError(null); setPendingDelete(null); setConfirmingClientDelete(true); }}>Delete Client</button>
       </div>
+      {clientDeleteError && <p role="alert" className="notice error-notice">{clientDeleteError}</p>}
+      {confirmingClientDelete && <div role="alertdialog" aria-modal="true" aria-labelledby="delete-client-title" className="notice error-notice delete-confirmation">
+        <strong id="delete-client-title">Delete {summary.name}?</strong>
+        <p>This will remove this client setup and all of its report records from Tention Reports.</p>
+        <p>Google Drive files and Google Docs are not deleted.</p>
+        <p><strong>This action cannot be undone.</strong></p>
+        <div className="actions"><button autoFocus disabled={deletingClient} onClick={() => setConfirmingClientDelete(false)}>Cancel</button><button className="danger-solid" disabled={deletingClient} onClick={() => void confirmClientDelete()}>{deletingClient ? "Deleting…" : "Delete Client"}</button></div>
+      </div>}
     </section>
     <section className="card" aria-label="Reports"><h2>Reports</h2>
       {months.length === 0 ? <p className="empty">No reports yet.</p> : <ul className="recent-list">{months.map((month) => {

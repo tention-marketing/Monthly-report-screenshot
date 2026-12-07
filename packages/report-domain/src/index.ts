@@ -3,6 +3,7 @@ import { ReportPersistenceError } from "./persistence-error.js";
 export * from "./persistence-error.js";
 export * from "./client-report-targets.js";
 export * from "./client-id.js";
+export * from "./client-deletion.js";
 import {
   isAcceptedCapture, isValidIanaTimeZone, matchesReportCaptureSpec, REPORT_CAPTURE_SPEC_V1, reportCaptureSpecByScreenshotType, TOP_CAMPAIGNS_LIMIT, reportSectionKeySchema, screenshotSectionMapping,
   type ClientSummary, type ReportDraft, type ReportMonth, type ReportSectionKey,
@@ -418,6 +419,18 @@ export class InMemoryReportDraftRepository implements ReportDraftRepository {
     const parsed = parseDraft(draft);
     this.drafts.set(parsed.id, structuredClone(parsed));
     return structuredClone(parsed);
+  }
+  /**
+   * Client deletion, step 1 of 2 (synchronous, no mutation): every report of exactly this client ID with its artifacts.
+   * `commit` removes them; it is called only after every check of the whole client deletion has passed.
+   */
+  planClientReportsDeletion(clientId: string): { reports: ReportDraft[]; artifacts: ReportPdfArtifact[]; commit(): void } {
+    const ids = [...this.drafts.values()].filter((draft) => draft.client.id === clientId).map(({ id }) => id);
+    return {
+      reports: ids.map((id) => structuredClone(this.drafts.get(id)!)),
+      artifacts: ids.flatMap((id) => structuredClone(this.artifacts.get(id) ?? [])),
+      commit: () => { for (const id of ids) { this.history.delete(id); this.artifacts.delete(id); this.drafts.delete(id); } },
+    };
   }
   private requireCurrent(id: string, expectedVersion: number): ReportDraft {
     const current = this.drafts.get(id);

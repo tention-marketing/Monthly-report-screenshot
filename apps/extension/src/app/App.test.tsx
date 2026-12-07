@@ -111,6 +111,7 @@ function baseMockApi(overrides: Partial<Record<keyof ApiClient, unknown>>): ApiC
     getReportDraft: vi.fn().mockResolvedValue(report),
     deleteReportDraft: vi.fn().mockResolvedValue(undefined),
     deleteClientReport: vi.fn().mockResolvedValue({ reportId: report.id, driveFilesRetained: 0 }),
+    deleteClient: vi.fn(),
     listReportDrafts: vi.fn().mockResolvedValue([]),
     validateReportDraft: vi.fn().mockResolvedValue(report.validation),
     getReportHistory: vi.fn().mockResolvedValue([]),
@@ -1732,6 +1733,15 @@ describe("client onboarding (phase 1) before monthly reports (phase 2)", () => {
       const [removed] = reports.splice(index, 1);
       return { reportId, driveFilesRetained: removed!.status === "generated" ? 2 : 0 };
     }) as ApiClient["deleteClientReport"];
+    // Mirrors DELETE /clients/:clientId: by stable ID only, all-or-nothing, refused while a report generates.
+    api.deleteClient = vi.fn(async (clientId: string) => {
+      if (!store.get(clientId)?.profile) throw new ApiError("CLIENT_NOT_FOUND", "This client no longer exists.", 404);
+      const owned = reports.filter((draft) => draft.client.id === clientId);
+      if (owned.some(({ status }) => status === "generating")) throw new ApiError("CLIENT_DELETE_BLOCKED_GENERATING", "A report for this client is currently generating.", 409);
+      for (const draft of owned) reports.splice(reports.indexOf(draft), 1);
+      store.delete(clientId);
+      return { clientId, reportIds: owned.map(({ id }) => id), driveFilesRetained: owned.filter(({ status }) => status === "generated").length * 2 };
+    }) as ApiClient["deleteClient"];
     return { api, store, reports };
   }
   function discoveryFakes() {
@@ -1933,6 +1943,221 @@ describe("client onboarding (phase 1) before monthly reports (phase 2)", () => {
       await user.click(await screen.findByRole("button", { name: "Create & Start Automatic Capture" }));
       await waitFor(() => expect(api.createReportDraft).toHaveBeenCalledWith(expect.objectContaining({ client: { id: "steven-dann" }, reportMonth: { year: 2026, month: 10 } })));
       await expect(vi.mocked(api.createReportDraft).mock.results[0]!.value).resolves.toMatchObject({ client: clientReportSnapshot(readySteven()), reportMonth: { year: 2026, month: 10 } });
+    });
+  });
+
+  describe("Delete Client (the client and all of its reports; separate from Delete Report)", () => {
+    const steven = (id: string, month: number, status: ReportDraft["status"]): ReportDraft => ({ ...report, id, client: clientReportSnapshot(readySteven()), reportMonth: { year: 2026, month: month as ReportDraft["reportMonth"]["month"] }, status });
+    const SEPTEMBER_ID = "c1111111-1111-4111-8111-111111111111";
+    const OCTOBER_ID = "c2222222-2222-4222-8222-222222222222";
+    const CLUB_ID = "c3333333-3333-4333-8333-333333333333";
+    const clubReport = (): ReportDraft => ({ ...report, id: CLUB_ID, client: clientReportSnapshot(club()), reportMonth: { year: 2026, month: 9 }, status: "generated" });
+    /** A second client whose display name is identical to Steven Dann's, under a different stable ID. */
+    const stevenTwin = () => targets("steven-dann-2", { profile: { name: "Steven Dann", timezone: "America/New_York", currency: "USD", conversionMetric: { label: "Placed Order", providerMetricId: "SD2met" }, sections: null }, businessReview: { dashboardUrl: "https://www.klaviyo.com/analytics/dashboards/01SD2", displayName: "Business Review", accountLabel: "Steven Dann" }, sourceUrls: READY_SOURCES });
+    function start(drafts: ReportDraft[] = [steven(SEPTEMBER_ID, 9, "generated"), steven(OCTOBER_ID, 10, "captures_incomplete"), clubReport()], clients = [readySteven(), club()], automaticCaptureService?: AutoCaptureService) {
+      const state = backend(clients, drafts);
+      state.api.getReportDraft = vi.fn(async (id: string) => { const found = state.reports.find((draft) => draft.id === id); if (!found) throw new ApiError("REPORT_NOT_FOUND", "Report not found.", 404); return structuredClone(found); }) as ApiClient["getReportDraft"];
+      const reload = vi.fn(); vi.stubGlobal("location", { ...window.location, reload });
+      const user = userEvent.setup(); renderOnboarding(state.api, discoveryFakes(), automaticCaptureService);
+      return { ...state, user, reload };
+    }
+    afterEach(() => { vi.unstubAllGlobals(); window.sessionStorage.clear(); });
+    const recentList = () => screen.getByRole("heading", { name: "Recent Reports" }).closest("section")!;
+    const recentRow = (client: string, month: string) => within(recentList()).queryAllByRole("listitem").find((item) => item.textContent?.includes(client) && item.textContent.includes(month)) ?? null;
+    const clientList = () => screen.queryByRole("region", { name: "Clients" });
+    async function openClient(user: ReturnType<typeof userEvent.setup>, label = "Steven Dann READY", index = 0) {
+      await user.click((await screen.findAllByRole("button", { name: label }))[index]!);
+      return screen.findByRole("region", { name: "Reports" });
+    }
+    async function confirmDelete(user: ReturnType<typeof userEvent.setup>) {
+      await user.click(screen.getByRole("button", { name: "Delete Client" }));
+      await user.click(within(screen.getByRole("alertdialog", { name: /^Delete .*\?$/ })).getByRole("button", { name: "Delete Client" }));
+    }
+
+    it("1. shows Delete Client after Advanced / Debug, in the destructive style", async () => {
+      const { user } = start();
+      await openClient(user);
+      const actions = screen.getByRole("button", { name: "Advanced / Debug" }).parentElement!;
+      expect(within(actions).getAllByRole("button").map((button) => button.textContent)).toEqual(["Create New Report", "Edit Client Setup", "Advanced / Debug", "Delete Client"]);
+      expect(within(actions).getByRole("button", { name: "Delete Client" })).toHaveClass("danger");
+    });
+
+    it("2 + 3. the confirmation names the client and says it cannot be undone; Cancel deletes nothing", async () => {
+      const { api, user, store } = start();
+      await openClient(user);
+      await user.click(screen.getByRole("button", { name: "Delete Client" }));
+      const dialog = screen.getByRole("alertdialog", { name: "Delete Steven Dann?" });
+      expect(dialog).toHaveTextContent("This will remove this client setup and all of its report records from Tention Reports.");
+      expect(dialog).toHaveTextContent("This action cannot be undone.");
+      expect(within(dialog).getByRole("button", { name: "Delete Client" })).toHaveClass("danger-solid");
+      await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      expect(api.deleteClient).not.toHaveBeenCalled();
+      expect(store.has("steven-dann")).toBe(true);
+      expect(screen.getByRole("heading", { name: "Steven Dann" })).toBeInTheDocument();
+      expect(recentRow("Steven Dann", "September 2026")).not.toBeNull();
+    });
+
+    it("4, 5, 8, 9, 10, 15, 19. deletes the client: back to Clients, gone from Clients and Recent Reports at once, without a reload", async () => {
+      const { api, user, reload, store, reports } = start();
+      await openClient(user);
+      // The list refreshes never answer: the client and its reports must still go away immediately.
+      vi.mocked(api.listReportDrafts).mockImplementation(() => new Promise(() => undefined));
+      vi.mocked(api.listClientSetups).mockImplementation(() => new Promise(() => undefined));
+      await confirmDelete(user);
+      expect(await screen.findByText("Steven Dann deleted. Google Drive files were not deleted.")).toBeInTheDocument();
+      expect(api.deleteClient).toHaveBeenCalledTimes(1);
+      expect(api.deleteClient).toHaveBeenCalledWith("steven-dann");
+      expect(screen.getByRole("heading", { name: "Clients" })).toBeInTheDocument();
+      expect(within(clientList()!).queryByRole("button", { name: /Steven Dann/ })).toBeNull();
+      expect(within(clientList()!).getByRole("button", { name: "Club Furniture READY" })).toBeInTheDocument();
+      expect(recentRow("Steven Dann", "September 2026")).toBeNull();
+      expect(recentRow("Steven Dann", "October 2026")).toBeNull();
+      expect(recentRow("Club Furniture", "September 2026")).not.toBeNull();
+      expect(reload).not.toHaveBeenCalled();
+      expect(store.has("steven-dann")).toBe(false);
+      expect(reports.map(({ id }) => id)).toEqual([CLUB_ID]);
+    });
+
+    it("19. a stale list answer that started before the delete cannot bring the client or its reports back", async () => {
+      const { api, user } = start();
+      await openClient(user);
+      const staleSetups = await api.listClientSetups();
+      const staleReports = await api.listReportDrafts();
+      await confirmDelete(user);
+      await screen.findByText(/Steven Dann deleted\./);
+      // Late answers from before the delete.
+      vi.mocked(api.listClientSetups).mockResolvedValue(staleSetups);
+      vi.mocked(api.listReportDrafts).mockResolvedValue(staleReports);
+      await user.click(within(recentRow("Club Furniture", "September 2026")!).getByRole("button", { name: "Open Report" }));
+      await user.click(await screen.findByRole("button", { name: "Clients" }));
+      await screen.findByRole("heading", { name: "Clients" });
+      await waitFor(() => expect(recentRow("Club Furniture", "September 2026")).not.toBeNull());
+      expect(recentRow("Steven Dann", "September 2026")).toBeNull();
+      expect(recentRow("Steven Dann", "October 2026")).toBeNull();
+    });
+
+    it("14. deletes a client with zero reports", async () => {
+      const { api, user } = start([clubReport()]);
+      const reports = await openClient(user);
+      expect(within(reports).queryByRole("button", { name: "Open Report" })).toBeNull();
+      await confirmDelete(user);
+      expect(await screen.findByText("Steven Dann deleted.")).toBeInTheDocument();
+      expect(api.deleteClient).toHaveBeenCalledWith("steven-dann");
+      expect(within(clientList()!).queryByRole("button", { name: /Steven Dann/ })).toBeNull();
+    });
+
+    it("6 + 18. only the client with this stable ID is deleted, never another client with the same display name", async () => {
+      const twinReport: ReportDraft = { ...report, id: "c4444444-4444-4444-8444-444444444444", client: clientReportSnapshot(stevenTwin()), reportMonth: { year: 2026, month: 10 }, status: "generated" };
+      const { api, user, store, reports } = start([steven(SEPTEMBER_ID, 9, "generated"), twinReport, clubReport()], [readySteven(), stevenTwin(), club()]);
+      await openClient(user, "Steven Dann READY", 1);
+      const openedId = vi.mocked(api.getClientSetup).mock.calls.at(-1)![0];
+      await confirmDelete(user);
+      await screen.findByText(/Steven Dann deleted\./);
+      expect(api.deleteClient).toHaveBeenCalledWith(openedId);
+      const survivor = openedId === "steven-dann" ? "steven-dann-2" : "steven-dann";
+      expect(store.has(survivor)).toBe(true); expect(store.has(openedId)).toBe(false);
+      expect(within(clientList()!).getAllByRole("button", { name: "Steven Dann READY" })).toHaveLength(1);
+      const survivingReport = survivor === "steven-dann" ? SEPTEMBER_ID : twinReport.id;
+      expect(reports.map(({ id }) => id).sort()).toEqual([CLUB_ID, survivingReport].sort());
+      expect(recentRow("Steven Dann", survivor === "steven-dann" ? "September 2026" : "October 2026")).not.toBeNull();
+    });
+
+    it("11 + 20. clears the active report, pending capture and automatic capture state of every deleted report; nothing resumes", async () => {
+      const service: AutoCaptureService = { start: vi.fn(), get: vi.fn().mockResolvedValue(null), clear: vi.fn().mockResolvedValue(undefined) };
+      window.sessionStorage.setItem(`tention.pending-capture.${OCTOBER_ID}`, "overview");
+      window.sessionStorage.setItem(`tention.klaviyo-account-url.${OCTOBER_ID}`, "https://www.klaviyo.com/dashboard");
+      window.sessionStorage.setItem(`tention.pending-capture.${CLUB_ID}`, "overview");
+      const { api, user } = start(undefined, undefined, service);
+      await openClient(user);
+      await confirmDelete(user);
+      await screen.findByText(/Steven Dann deleted\./);
+      await waitFor(() => expect(service.clear).toHaveBeenCalledWith({ reportId: OCTOBER_ID, screenshotType: "overview" }));
+      expect(service.clear).toHaveBeenCalledWith({ reportId: SEPTEMBER_ID, screenshotType: "email_subscriber_growth" });
+      expect(vi.mocked(service.clear).mock.calls.some(([request]) => request.reportId === CLUB_ID)).toBe(false);
+      expect(window.sessionStorage.getItem(`tention.pending-capture.${OCTOBER_ID}`)).toBeNull();
+      expect(window.sessionStorage.getItem(`tention.klaviyo-account-url.${OCTOBER_ID}`)).toBeNull();
+      expect(window.sessionStorage.getItem(`tention.pending-capture.${CLUB_ID}`)).toBe("overview");
+      expect(service.start).not.toHaveBeenCalled();
+      expect(api.getReportDraft).not.toHaveBeenCalledWith(OCTOBER_ID);
+    });
+
+    it("11. a restored active report of the deleted client is closed and never reopened", async () => {
+      window.sessionStorage.setItem("tention.active-report-id", OCTOBER_ID);
+      const { api, user } = start();
+      // The panel restores the open report; go back to its client and delete the client.
+      await waitFor(() => expect(api.getReportDraft).toHaveBeenCalledWith(OCTOBER_ID));
+      await user.click(await screen.findByRole("button", { name: "Clients" }));
+      await openClient(user);
+      await confirmDelete(user);
+      await screen.findByText(/Steven Dann deleted\./);
+      expect(window.sessionStorage.getItem("tention.active-report-id")).toBeNull();
+      const opens = vi.mocked(api.getReportDraft).mock.calls.length;
+      await waitFor(() => expect(screen.getByRole("heading", { name: "Clients" })).toBeInTheDocument());
+      expect(vi.mocked(api.getReportDraft).mock.calls.length).toBe(opens);
+    });
+
+    it("13. a refused delete (a report is generating) keeps the client, its reports and the page", async () => {
+      const { api, user, store } = start([steven(SEPTEMBER_ID, 9, "generated"), steven(OCTOBER_ID, 10, "generating")]);
+      await openClient(user);
+      await confirmDelete(user);
+      expect(await screen.findByRole("alert")).toHaveTextContent("A report for this client is currently generating. Try again after generation finishes. Nothing was deleted.");
+      expect(api.deleteClient).toHaveBeenCalledTimes(1);
+      expect(store.has("steven-dann")).toBe(true);
+      expect(screen.getByRole("heading", { name: "Steven Dann" })).toBeInTheDocument();
+      expect(recentRow("Steven Dann", "September 2026")).not.toBeNull();
+    });
+
+    it("13. a backend failure keeps everything and says nothing was deleted", async () => {
+      const { api, user } = start();
+      await openClient(user);
+      vi.mocked(api.deleteClient).mockRejectedValueOnce(new ApiError("CLIENT_DELETE_FAILED", "Client could not be deleted. Nothing was deleted.", 500));
+      await confirmDelete(user);
+      expect(await screen.findByRole("alert")).toHaveTextContent("Steven Dann could not be deleted. Nothing was deleted.");
+      expect(screen.getByRole("heading", { name: "Steven Dann" })).toBeInTheDocument();
+      expect(recentRow("Steven Dann", "October 2026")).not.toBeNull();
+    });
+
+    it("12. a client already deleted elsewhere (404) is reconciled away instead of showing an error", async () => {
+      const { api, user, store } = start();
+      await openClient(user);
+      store.delete("steven-dann");
+      await confirmDelete(user);
+      expect(await screen.findByText("Steven Dann deleted.")).toBeInTheDocument();
+      expect(api.deleteClient).toHaveBeenCalledWith("steven-dann");
+      expect(within(clientList()!).queryByRole("button", { name: /Steven Dann/ })).toBeNull();
+      expect(recentRow("Steven Dann", "September 2026")).toBeNull();
+    });
+
+    it("16 + 17. Delete Report on the same page still deletes one month only and never calls Delete Client", async () => {
+      const { api, user, store } = start();
+      const reports = await openClient(user);
+      await user.click(within(within(reports).getByText("October 2026").closest("li")!).getByRole("button", { name: "Delete October 2026 report" }));
+      await user.click(within(screen.getByRole("alertdialog", { name: "Delete October 2026 report?" })).getByRole("button", { name: "Delete Report" }));
+      expect(await within(reports).findByRole("status")).toHaveTextContent("October 2026 report deleted.");
+      expect(api.deleteClientReport).toHaveBeenCalledWith("steven-dann", OCTOBER_ID);
+      expect(api.deleteClient).not.toHaveBeenCalled();
+      expect(store.has("steven-dann")).toBe(true);
+      expect(screen.getByRole("heading", { name: "Steven Dann" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Delete Client" })).toBeInTheDocument();
+      await waitFor(() => expect(recentRow("Steven Dann", "October 2026")).toBeNull());
+      expect(recentRow("Steven Dann", "September 2026")).not.toBeNull();
+    });
+
+    it("the same client can be added again afterwards and is listed again", async () => {
+      const { user } = start();
+      await openClient(user);
+      await confirmDelete(user);
+      await screen.findByText(/Steven Dann deleted\./);
+      await user.click(screen.getByRole("button", { name: "+ Add New Client" }));
+      await user.type(screen.getByLabelText("Client Name"), "Steven Dann");
+      await user.click(screen.getByRole("button", { name: "Continue" }));
+      // Setup → client page → Clients: the re-added client (same stable ID) is listed again with an empty history.
+      await user.click(await screen.findByRole("button", { name: "← Steven Dann" }));
+      expect(await screen.findByRole("heading", { name: "Steven Dann" })).toBeInTheDocument();
+      expect(within(screen.getByRole("region", { name: "Reports" })).queryByRole("button", { name: "Open Report" })).toBeNull();
+      await user.click(screen.getByRole("button", { name: "← Clients" }));
+      expect(await within(clientList()!).findByRole("button", { name: /^Steven Dann / })).toBeInTheDocument();
     });
   });
 

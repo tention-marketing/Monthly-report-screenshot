@@ -1,6 +1,7 @@
 import Fastify from "fastify";
 import cors from "@fastify/cors";
-import { InMemoryClientReportTargetsRepository, InMemoryReportDraftRepository, type ClientReportTargetsRepository, type ReportDraftRepository } from "@tention/report-domain";
+import { InMemoryClientReportTargetsRepository, InMemoryReportDraftRepository, type ClientDeletionRepository, type ClientReportTargetsRepository, type ReportDraftRepository } from "@tention/report-domain";
+import { inMemoryClientDeletion } from "./db/configured-repository.js";
 import { clientReportTargetRoutes } from "./routes/client-report-targets.js";
 import { healthRoutes } from "./routes/health.js";
 import { reportDraftRoutes } from "./routes/report-drafts.js";
@@ -14,6 +15,8 @@ export interface AppOptions {
   logger?: boolean;
   repository?: ReportDraftRepository;
   clientReportTargetsRepository?: ClientReportTargetsRepository;
+  /** Atomic Delete Client; defaults to the in-memory one when both repositories are in memory, otherwise unavailable. */
+  clientDeletionRepository?: ClientDeletionRepository | null;
   now?: () => Date;
   allowedOrigins?: readonly string[];
   screenshotStorage?: ScreenshotStorage;
@@ -63,6 +66,7 @@ export function buildApp(options: AppOptions = {}) {
     prefix: "/api/v1",
     repository,
     clientReportTargetsRepository,
+    clientDeletionRepository: options.clientDeletionRepository === undefined ? inMemoryClientDeletion(repository, clientReportTargetsRepository) : options.clientDeletionRepository,
     screenshotStorage,
     pdfArtifactStorage,
     pdfRenderer,

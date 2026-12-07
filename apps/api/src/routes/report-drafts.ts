@@ -1,7 +1,7 @@
 import {
   applyAutomatedValidation, applyClientProfileCurrency, applyReportEvent, createReportDraft, finalGenerationDataBlockers, ReportDomainError, ReportPersistenceError,
   replacementInvalidatesCaptureReview, replaceScreenshotAndInvalidateCaptureReview,
-  upsertScreenshotMetadata, validateReportDraft, type ClientReportTargetsRepository, type ReportDraftRepository, type ReportEvent,
+  upsertScreenshotMetadata, validateReportDraft, type ClientDeletionRepository, type ClientReportTargetsRepository, type ReportDraftRepository, type ReportEvent,
 } from "@tention/report-domain";
 import {
   clientReportSnapshot, clientSetupBlockers, type ClientSetupBlocker,
@@ -23,7 +23,10 @@ import { renderReportGoogleDocHtml } from "../reports/report-google-doc.js";
 import { assertReportMonthConsistent, finalPdfFilename, ReportMonthMismatchError } from "../reports/report-month-safety.js";
 
 interface RouteOptions {
-  repository: ReportDraftRepository; clientReportTargetsRepository: ClientReportTargetsRepository; screenshotStorage: ScreenshotStorage; pdfArtifactStorage: PdfArtifactStorage; pdfRenderer: PdfRenderer; pdfDriveDelivery?: PdfDriveDelivery | null; googleDocSync?: ReportGoogleDocSync | null; now: () => Date;
+  repository: ReportDraftRepository; clientReportTargetsRepository: ClientReportTargetsRepository;
+  /** Atomic Delete Client (client setup + all its report records); null when this storage mode cannot provide it. */
+  clientDeletionRepository: ClientDeletionRepository | null;
+  screenshotStorage: ScreenshotStorage; pdfArtifactStorage: PdfArtifactStorage; pdfRenderer: PdfRenderer; pdfDriveDelivery?: PdfDriveDelivery | null; googleDocSync?: ReportGoogleDocSync | null; now: () => Date;
   /**
    * Monthly reports, final PDFs, Drive and Google Doc delivery exist only for a client whose setup is READY
    * (`clientSetupBlockers`). Production always enforces it; only fixtures for pre-onboarding behaviour turn it off.
@@ -149,17 +152,52 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
 
   /** Removes the report (version-checked, so a report that started generating meanwhile is refused) and its local assets; returns the Drive files left untouched. */
   async function deleteReportOwnedData(draft: ReportDraft, expectedVersion: number): Promise<number> {
-    const storageKeys = [...new Set(draft.screenshots.flatMap(({ storageKey }) => storageKey ? [storageKey] : []))];
     const artifacts = await options.repository.listArtifacts(draft.id);
-    const driveFilesRetained = artifacts.reduce((count, artifact) => count + (artifact.driveDelivery?.driveFileId ? 1 : 0) + (artifact.googleDoc?.googleDocId ? 1 : 0), 0);
     await options.repository.delete(draft.id, expectedVersion);
+    await removeLocalReportAssets(draft, artifacts);
+    return retainedDriveFiles(artifacts);
+  }
+
+  /**
+   * After the report rows are gone: its local screenshot files and local PDF files (keys recorded on those rows only).
+   * Best effort and logged; Google Drive files and Google Docs are never deleted.
+   */
+  async function removeLocalReportAssets(draft: ReportDraft, artifacts: readonly ReportPdfArtifact[]): Promise<void> {
+    const storageKeys = [...new Set(draft.screenshots.flatMap(({ storageKey }) => storageKey ? [storageKey] : []))];
     await Promise.all(storageKeys.map(async (storageKey) => {
       try { await options.screenshotStorage.delete(storageKey); }
       catch (error) { app.log.warn({ error, reportId: draft.id, storageKey }, "Report screenshot asset cleanup failed."); }
     }));
-    await Promise.all(artifacts.map(({ storageKey }) => options.pdfArtifactStorage.delete(storageKey).catch((error) => app.log.warn({ error, reportId: draft.id, storageKey }, "Report PDF artifact cleanup failed."))));
-    return driveFilesRetained;
+    await Promise.all(artifacts.filter(({ reportId }) => reportId === draft.id).map(({ storageKey }) => options.pdfArtifactStorage.delete(storageKey).catch((error) => app.log.warn({ error, reportId: draft.id, storageKey }, "Report PDF artifact cleanup failed."))));
   }
+
+  // Delete Client: the client (by its stable ID only) and every record that belongs only to it, in one atomic step —
+  // client setup (profile, timezone, currency, conversion metric, verified Klaviyo account and sources), its reports,
+  // their lifecycle history, screenshot metadata and PDF artifact rows with Drive / Google Doc metadata. Nothing is
+  // deleted if any part fails, or while one of its reports is generating. After the commit, the local screenshot and
+  // PDF files recorded on those reports are removed exactly as Delete Report removes them. Google Drive files and
+  // Google Docs are never deleted; the response says how many were left in place.
+  app.delete<{ Params: { clientId: string } }>("/clients/:clientId", async (request, reply) => {
+    const clientId = request.params.clientId.trim();
+    if (!clientId) return reply.code(400).send({ error: "INVALID_REQUEST", message: "A client ID is required." });
+    if (!options.clientDeletionRepository) return reply.code(500).send({ error: "CLIENT_DELETE_UNAVAILABLE", message: "Client deletion is not available for this storage configuration." });
+    let deleted: Awaited<ReturnType<ClientDeletionRepository["deleteClient"]>>;
+    try { deleted = await options.clientDeletionRepository.deleteClient(clientId); }
+    catch (error) {
+      const code = error instanceof ReportPersistenceError ? error.code : "CLIENT_DELETE_FAILED";
+      if (code === "CLIENT_NOT_FOUND") return reply.code(404).send({ error: code, message: "This client no longer exists." });
+      if (code === "CLIENT_DELETE_BLOCKED_GENERATING") return reply.code(409).send({ error: code, message: "A report for this client is currently generating. Try again after generation finishes." });
+      if (code === "PERSISTENCE_DATA_INVALID") return reply.code(409).send({ error: "CLIENT_DELETE_INTEGRITY_ERROR", message: "A stored record of this client could not be read. Nothing was deleted." });
+      app.log.error({ error, clientId }, "Client deletion failed; nothing was deleted.");
+      return reply.code(500).send({ error: "CLIENT_DELETE_FAILED", message: "Client could not be deleted. Nothing was deleted." });
+    }
+    for (const report of deleted.reports) await removeLocalReportAssets(report, deleted.artifacts);
+    return {
+      deleted: true, clientId: deleted.clientId,
+      reportIds: deleted.reports.map(({ id }) => id), reportsDeleted: deleted.reports.length,
+      driveFilesDeleted: false, driveFilesRetained: retainedDriveFiles(deleted.artifacts),
+    };
+  });
 
   // Applies the client's saved, verified profile currency to this report's frozen currency. The value is never taken
   // from the request; the reload must show that nothing but the currency (and version) changed.
@@ -636,6 +674,11 @@ async function verifyListingScopeTarget(type: ReturnType<typeof parseScreenshotT
       && proof.configuredEntities.length === targets.welcomeFlowListing.flows.length
       && targets.welcomeFlowListing.flows.every((target) => proof.configuredEntities.some((entity) => entity.id === target.id && entity.name === target.name && entity.channel === "email"));
   if (!valid) throw new ReportDomainError("REPORT_VALIDATION_FAILED", "Listing screenshot scope does not match the saved client targets.");
+}
+
+/** Drive archive PDFs and Google Docs recorded on these artifacts; deletion never removes them. */
+function retainedDriveFiles(artifacts: readonly ReportPdfArtifact[]): number {
+  return artifacts.reduce((count, artifact) => count + (artifact.driveDelivery?.driveFileId ? 1 : 0) + (artifact.googleDoc?.googleDocId ? 1 : 0), 0);
 }
 
 function sendError(reply: FastifyReply, error: unknown) {

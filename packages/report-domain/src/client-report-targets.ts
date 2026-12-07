@@ -98,6 +98,11 @@ export class InMemoryClientReportTargetsRepository implements ClientReportTarget
   private readonly values = new Map<string, ClientReportTargets>();
   async get(clientId: string): Promise<ClientReportTargets> { return structuredClone(this.values.get(clientId) ?? emptyClientReportTargets(clientId)); }
   async list(): Promise<ClientReportTargets[]> { return [...this.values.values()].map((value) => structuredClone(value)); }
+  /** Client deletion (synchronous, no mutation): the saved setup of exactly this client ID; `commit` removes it. */
+  planClientDeletion(clientId: string): { existing: ClientReportTargets | null; commit(): void } {
+    const existing = this.values.get(clientId);
+    return { existing: existing ? structuredClone(existing) : null, commit: () => { this.values.delete(clientId); } };
+  }
   async save(clientId: string, input: ClientReportTargetsInput, now: Date): Promise<ClientReportTargets> {
     const normalized = normalizeClientReportTargets(input);
     const existing = this.values.get(clientId);
