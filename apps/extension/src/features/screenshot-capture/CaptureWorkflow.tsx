@@ -12,6 +12,7 @@ import { isCanonicalDashboardScreenshotType, type DashboardFailureCode, type Das
 import { TOP_CAMPAIGN_ROW_COUNT, type CampaignsEvidence, type CampaignsFailureCode, type CampaignTargetBounds } from "../klaviyo-navigation/campaigns-capture.js";
 import type { AutoCaptureFailureState, AutoCaptureService, AutoCaptureState } from "../automatic-capture/auto-capture-service.js";
 import { configuredAutomaticCaptureUrl } from "./capture-source-url.js";
+import { BackNavigation } from "../navigation/BackNavigation.js";
 
 interface CaptureWorkflowProps {
   api: ApiClient;
@@ -32,6 +33,8 @@ interface CaptureWorkflowProps {
   onUploadStatus?(status: CaptureUploadStatus): void;
   onVersionConflict(): void;
   onCancel(): void;
+  /** The parent shown on the Back control ("← November 2026"); Back leaves without saving, asking first if a capture is unsaved. */
+  backLabel?: string;
 }
 
 export interface CaptureUploadStatus {
@@ -45,7 +48,7 @@ type Stage = "instructions" | "crop" | "review";
 
 export function CaptureWorkflow({
   api, captureService, report, clientTargets, screenshotType, label, navigationService, automaticCaptureService, klaviyoAccountUrl, onKlaviyoAccountUrlChange,
-  step, continueLabel = "Approve & Upload", autoStart = false, cropTemplateStore = createSessionCropTemplateStore(), onComplete, onUploadStatus, onVersionConflict, onCancel,
+  step, continueLabel = "Approve & Upload", autoStart = false, cropTemplateStore = createSessionCropTemplateStore(), onComplete, onUploadStatus, onVersionConflict, onCancel, backLabel = "Report",
 }: CaptureWorkflowProps) {
   const [stage, setStage] = useState<Stage>("instructions");
   const [activeTab, setActiveTab] = useState<ActiveCaptureTab | null>(null);
@@ -61,6 +64,7 @@ export function CaptureWorkflow({
   const [campaignsEvidence, setCampaignsEvidence] = useState<CampaignsEvidence | null>(null);
   const [subscriberGrowthEvidence, setSubscriberGrowthEvidence] = useState<SubscriberGrowthEvidence | null>(null);
   const [busy, setBusy] = useState(false);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [navigationMessage, setNavigationMessage] = useState<string | null>(null);
   const [autoPolling, setAutoPolling] = useState(false);
@@ -265,8 +269,19 @@ export function CaptureWorkflow({
     setAutoPolling(false); setAutomaticFailure(false); if (isAutomaticKlaviyoScreenshotType(screenshotType)) void automaticCaptureService.clear({ reportId: report.id, screenshotType });
   }
 
+  // Before anything is captured Back simply returns; a taken-but-unsaved screenshot is discarded only after a confirmation.
+  const back = () => stage === "instructions" ? onCancel() : setConfirmDiscard(true);
+  const backNavigation = <>
+    <BackNavigation label={backLabel} disabled={busy} onBack={back} />
+    {confirmDiscard && <div role="alertdialog" aria-modal="true" aria-labelledby="discard-capture-title" className="notice delete-confirmation">
+      <strong id="discard-capture-title">Discard this unsaved screenshot?</strong>
+      <p>It has not been saved on the report. Screenshots already saved on the report are not changed.</p>
+      <div className="actions"><button autoFocus onClick={() => setConfirmDiscard(false)}>Keep Editing</button><button className="primary" onClick={() => { setConfirmDiscard(false); onCancel(); }}>Discard & Go Back</button></div>
+    </div>}
+  </>;
+
   if (stage === "instructions") return <main className="capture-workflow">
-    <section className="card report-hero"><p className="kicker">{step ? `Step ${step.current} of ${step.total}` : "Capture screenshot"}</p><h1>{label}</h1><p className="report-month">{report.client.name}</p><p className="support-copy">Expected report period: {period}</p></section>
+    <section className="card report-hero">{backNavigation}<p className="kicker">{step ? `Step ${step.current} of ${step.total}` : "Capture screenshot"}</p><h1>{label}</h1><p className="report-month">{report.client.name}</p><p className="support-copy">Expected report period: {period}</p></section>
     <section className="card"><h2>Open the correct Klaviyo screen</h2><p className="support-copy">The extension can open a configured Klaviyo workspace, but it does not guess account IDs or provider routes. Verify the screen and selected month yourself whenever automatic verification is unavailable.</p>
       {monthComparisonCapture && <p className="notice warning-notice">Manual comparison proof is required. Capture a view that visibly shows the current period ({period}) and the immediately previous complete month ({previousComparisonPeriod}). “Compared to previous period” by itself is not sufficient.</p>}
       {screenshotType === "signup_form" && <p className="notice warning-notice">Listing-only capture: stay on the Sign-up Forms listing. Capture the all-forms table with its visible performance columns (the account-wide listing scope); do not open a form.</p>}
@@ -285,7 +300,7 @@ export function CaptureWorkflow({
   </main>;
 
   if (stage === "crop" && captured) return <main className="capture-workflow">
-    <section className="card"><p className="kicker">Crop screenshot</p><h1>{label}</h1><p className="support-copy">Drag across the exact Klaviyo card, chart, or table. Crop coordinates are mapped to the full PNG resolution.</p>
+    <section className="card">{backNavigation}<p className="kicker">Crop screenshot</p><h1>{label}</h1><p className="support-copy">Drag across the exact Klaviyo card, chart, or table. Crop coordinates are mapped to the full PNG resolution.</p>
       {automaticTarget && <p className="support-copy">Creating the verified Klaviyo crop from the visible target…</p>}
       <div className="crop-image" onPointerDown={automaticTarget ? undefined : beginSelection} onPointerMove={automaticTarget ? undefined : moveSelection} onPointerUp={automaticTarget ? undefined : endSelection} onPointerCancel={automaticTarget ? undefined : endSelection}>
         <img src={captured.dataUrl} alt="Captured browser tab" draggable={false} onLoad={(event) => {
@@ -302,7 +317,7 @@ export function CaptureWorkflow({
   </main>;
 
   return <main className="capture-workflow">
-    <section className="card"><p className="kicker">Review screenshot</p><h1>{label}</h1><p className="support-copy">{report.client.name} · {period}</p>
+    <section className="card">{backNavigation}<p className="kicker">Review screenshot</p><h1>{label}</h1><p className="support-copy">{report.client.name} · {period}</p>
       {previewUrl && <img className="crop-preview" src={previewUrl} alt={`Cropped ${label} screenshot`} />}
       <dl className="capture-details"><div><dt>Source</dt><dd>{hostLabel(captured?.sourceUrl ?? null)}</dd></div><div><dt>Dimensions</dt><dd>{croppedSize ? `${croppedSize.width} × ${croppedSize.height} PNG` : "—"}</dd></div><div><dt>Reporting Period</dt><dd>{period}</dd></div>{monthComparisonCapture && <div><dt>Previous Comparison</dt><dd>{previousComparisonPeriod}</dd></div>}{screenshotType === "top_flows" && typeof automaticTarget?.includedRowCount === "number" && <div><dt>Flows Captured</dt><dd>{topFlowsCountLabel(automaticTarget.includedRowCount)}</dd></div>}{screenshotType === "top_campaigns" && campaignsEvidence && <><div><dt>Campaign Metric</dt><dd>{campaignsEvidence.visibleMetricLabel}</dd></div><div><dt>Campaigns Captured</dt><dd>{campaignsEvidence.includedRowCount} of {campaignsEvidence.eligibleRowCount} eligible Sent campaigns</dd></div></>}</dl>
       {detectedPeriod ? <p className="notice success-notice">Period detected: {detectedPeriod}</p> : <label className="confirmation"><input type="checkbox" checked={periodConfirmed} onChange={(event) => setPeriodConfirmed(event.target.checked)} />{periodConfirmationText}</label>}

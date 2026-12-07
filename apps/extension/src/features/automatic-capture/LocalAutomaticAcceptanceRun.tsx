@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { MIN_KLAVIYO_VIEWPORT_WIDTH, formatZoom, klaviyoViewportTooNarrowMessage, type KlaviyoViewportNormalization, type KlaviyoZoomRestore } from "./klaviyo-viewport.js";
 import { createScreenshotSourceProof, matchesReportCaptureSpec, screenshotSourceProofSchema, verifyBusinessPerformance, type BusinessPerformanceEvidence, type ClientReportTargets, type ReportDraft, type ScreenshotType } from "@tention/report-schema";
 import type { ApiClient, AutomaticCaptureSectionResult } from "@tention/api-client";
@@ -10,6 +10,7 @@ import type { BusinessReviewTargetBounds } from "../klaviyo-navigation/business-
 import type { DashboardTargetBounds } from "../klaviyo-navigation/dashboard-capture.js";
 import { TOP_CAMPAIGN_ROW_COUNT } from "../klaviyo-navigation/campaigns-capture.js";
 import { classifyFailure, recoveryPlan, type RecoveryAction } from "./recovery-policy.js";
+import { BackNavigation } from "../navigation/BackNavigation.js";
 
 interface Props {
   api: ApiClient; report: ReportDraft; targets: ClientReportTargets | null; plan: ChecklistItem[]; service: AutoCaptureService; onClose(report?: ReportDraft): void;
@@ -26,6 +27,10 @@ interface Props {
   onPersisted?(report: ReportDraft): void;
   /** Return to the report as soon as every planned section passed (automatic finalization continues there). */
   closeOnSuccess?: boolean;
+  /** The parent shown on the Back control ("← November 2026"). */
+  backLabel?: string;
+  /** Tells the panel whether a run is in progress, so nothing else can navigate away from it silently. */
+  onRunningChange?(running: boolean): void;
 }
 type Result = { section: string; label: string; status: "pending" | "running" | "PASS" | "FAIL"; phase: "Preparing" | "Capturing"; durationMs: number | null; attempt: number; error: string | undefined };
 type Target = BusinessReviewTargetBounds | DashboardTargetBounds;
@@ -47,7 +52,7 @@ const semantic: Partial<Record<ScreenshotType, { card: string; view: string | nu
 };
 
 /** Local acceptance uses the real toolbar-authorized capture controllers but stores evidence outside canonical screenshots. */
-export function LocalAutomaticAcceptanceRun({ api, report, targets, plan, service, onClose, mode = "full", allSections = plan, diagnostics = false, onPersisted, closeOnSuccess = false }: Props) {
+export function LocalAutomaticAcceptanceRun({ api, report, targets, plan, service, onClose, mode = "full", allSections = plan, diagnostics = false, onPersisted, closeOnSuccess = false, backLabel = "Report", onRunningChange }: Props) {
   const position = (section: string) => `${allSections.findIndex((item) => item.screenshotType === section) + 1}/${allSections.length}`;
   const [results, setResults] = useState<Result[]>(() => plan.map((item) => ({ section: item.screenshotType!, label: item.label, status: "pending", phase: "Preparing", durationMs: null, attempt: 0, error: undefined })));
   const [runId, setRunId] = useState<string | null>(null);
@@ -62,6 +67,17 @@ export function LocalAutomaticAcceptanceRun({ api, report, targets, plan, servic
   // Production has no run store: a failed section's attempt record stays here so it can be copied for diagnosis.
   const [failureRecords, setFailureRecords] = useState<Record<string, Record<string, unknown>[]>>({});
   const [copiedSection, setCopiedSection] = useState<string | null>(null);
+  // Back during a run asks first. Confirming stops the run between sections: the section in progress finishes and is
+  // saved as usual, later sections are not started, and the screen then returns to the report (Resume continues).
+  const [confirmLeave, setConfirmLeave] = useState(false);
+  const stopRequested = useRef(false);
+  const [stopping, setStopping] = useState(false);
+  const closed = useRef(false);
+  const close = (updated?: ReportDraft) => { if (closed.current) return; closed.current = true; onClose(updated); };
+  // Layout effects: the panel knows a run is active before the run screen is painted, so no frame shows a way to leave it silently.
+  useLayoutEffect(() => { onRunningChange?.(running); }, [running, onRunningChange]);
+  useLayoutEffect(() => () => onRunningChange?.(false), [onRunningChange]);
+  useEffect(() => { if (!running && stopRequested.current) close(canonicalReport ?? undefined); });
 
   useEffect(() => {
     if (started.current) return;
@@ -107,6 +123,7 @@ export function LocalAutomaticAcceptanceRun({ api, report, targets, plan, servic
     // This loop is an explicit barrier: each section's final backend acknowledgement
     // is awaited before the next section is allowed to begin.
     sectionLoop: for (let index = 0; index < plan.length; index += 1) {
+      if (stopRequested.current) break;
       const item = plan[index]!; const type = item.screenshotType!; const sectionStart = performance.now();
       const sourceUrl = configuredAutomaticCaptureUrl(type, targets);
       const description = semantic[type] ?? { card: "Configured semantic reporting target", view: null };
@@ -119,6 +136,8 @@ export function LocalAutomaticAcceptanceRun({ api, report, targets, plan, servic
       setResults((current) => current.map((result) => result.section === type ? { ...result, status: "running", phase: "Preparing", attempt: 1, error: undefined } : result));
 
       for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+        // A requested stop never starts another retry; the attempt already in flight has finished by now.
+        if (attempt > 1 && stopRequested.current) break;
         const start = performance.now(); const startedAt = new Date().toISOString();
         const recovery = recoveryPlan(attempt, previousFailure, earlierActions); earlierActions = recovery.actions;
         const recoveryRecord = { PREVIOUS_FAILURE: recovery.previousFailure, FAILURE_CATEGORY: recovery.category, KNOWN_FAILURE: recovery.knownFailure, RECOVERY_LEVEL: recovery.level, RECOVERY_ACTION: recovery.actions };
@@ -302,6 +321,12 @@ export function LocalAutomaticAcceptanceRun({ api, report, targets, plan, servic
           }
         }
       }
+      if (!passed && stopRequested.current) {
+        // Stopped by the user, not failed: the section stays missing on the report and Resume captures it.
+        await release(lastRequest);
+        setResults((current) => current.map((result) => result.section === type ? { ...result, status: "pending", durationMs: Math.round(performance.now() - sectionStart), error: "Stopped before this section was saved." } : result));
+        break;
+      }
       if (!passed && !paused) {
         // A failed section only advances after its bounded retry policy. In this
         // acceptance mode we pause instead of producing misleading cascade FAILs.
@@ -318,7 +343,7 @@ export function LocalAutomaticAcceptanceRun({ api, report, targets, plan, servic
     }
     setRunDurationMs(Math.round(performance.now() - runStart));
     setRunning(false);
-    if (closeOnSuccess && persistedPassCount === plan.length) onClose(canonical);
+    if (closeOnSuccess && persistedPassCount === plan.length) close(canonical);
   }
 
   const passed = results.filter(({ status }) => status === "PASS").length;
@@ -337,6 +362,13 @@ export function LocalAutomaticAcceptanceRun({ api, report, targets, plan, servic
     catch { setRunError("The diagnostics could not be copied to the clipboard."); }
   }
   return <main className="capture-workflow"><section className="card" aria-live="polite">
+    <BackNavigation label={backLabel} disabled={stopping} onBack={() => running ? setConfirmLeave(true) : close(canonicalReport ?? undefined)} />
+    {confirmLeave && running && !stopping && <div role="alertdialog" aria-modal="true" aria-labelledby="leave-run-title" className="notice delete-confirmation">
+      <strong id="leave-run-title">Stop automatic capture?</strong>
+      <p>The section in progress finishes and is saved. The remaining sections are not started. Every saved section stays on the report, and Resume Automatic Capture continues later.</p>
+      <div className="actions"><button autoFocus onClick={() => setConfirmLeave(false)}>Keep Capturing</button><button className="primary" onClick={() => { stopRequested.current = true; setStopping(true); setConfirmLeave(false); }}>Stop & Go Back</button></div>
+    </div>}
+    {stopping && running && <p role="status" className="notice">Stopping after the current section… Its capture is saved first, then you return to the report.</p>}
     <p className="kicker">Automatic Capture</p><h1>{running ? "Automatic capture running" : paused ? "Automatic capture paused" : passed === plan.length ? "Automatic Capture Complete" : "Automatic capture finished"}</h1><p className="report-month">{report.client.name}</p><p className="support-copy">Extension build {EXTENSION_BUILD}</p>
     {!running && <h2>AUTOMATIC CAPTURE RESULTS</h2>}
     <p className="support-copy">{running ? "Each section is verified and saved on the report before the next one starts. No review is needed between sections." : paused ? `${results.find(({ status }) => status === "FAIL")?.label ?? "The current section"} needs attention. Sections that passed are saved on the report; later sections were not started. Resume captures only what is missing.` : passed === plan.length ? `${passed}/${plan.length} PASS · saved on this report. The final report is generated automatically; human review is optional.` : "Automatic capture finished."}</p>
@@ -347,7 +379,7 @@ export function LocalAutomaticAcceptanceRun({ api, report, targets, plan, servic
     {zoom && <p className="support-copy">Klaviyo zoom: {formatZoom(zoom.originalZoom)} → {formatZoom(zoom.captureZoom)} for capture · viewport {Math.round(zoom.viewport.width)} px (minimum {MIN_KLAVIYO_VIEWPORT_WIDTH} px)</p>}
     {zoomRestore?.restored && <p className="support-copy">Klaviyo zoom restored to {formatZoom(zoomRestore.originalZoom)}.</p>}
     {runError && <p role="alert" className="notice error-notice">{runError}</p>}
-    {!running && <button className="secondary" onClick={() => onClose(canonicalReport ?? undefined)}>Back to report</button>}
+    {!running && <button className="secondary" onClick={() => close(canonicalReport ?? undefined)}>Back to report</button>}
   </section></main>;
 }
 

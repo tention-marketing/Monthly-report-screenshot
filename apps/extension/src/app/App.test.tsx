@@ -164,6 +164,14 @@ function automaticService(state: AutoCaptureState, restored: AutoCaptureState | 
   return { start: vi.fn().mockResolvedValue(state), get: vi.fn().mockResolvedValue(restored), clear: vi.fn().mockResolvedValue(undefined) };
 }
 
+
+/** The one Back control of the current screen ("← Parent"); every non-root screen has exactly one. */
+function backNavigation(): HTMLElement {
+  const navs = screen.getAllByRole("navigation", { name: "Back navigation" });
+  expect(navs).toHaveLength(1);
+  return within(navs[0]!).getByRole("button");
+}
+
 describe("extension report workflow", () => {
   it("shows API unavailable state and retry", async () => {
     renderApp(mockApi({ health: vi.fn().mockRejectedValue(new ApiError("NETWORK_ERROR", "offline", null)) }));
@@ -437,6 +445,22 @@ describe("extension report workflow", () => {
       expect(screen.queryByText(/Approve all .* before generating/)).toBeNull();
     });
 
+    it("9. Review & Approve All → the report, without approving or generating", async () => {
+      const { canonical } = capturedNine();
+      const generated = { ...machineValidated(canonical), status: "generated" as const, version: 13 };
+      const api = mockApi({ listReportDrafts: vi.fn().mockResolvedValue([generated]), getReportDraft: vi.fn().mockResolvedValue(generated), getPendingImportedScreenshotImage: vi.fn().mockResolvedValue(new Blob(["png"])), approveImportedScreenshot: vi.fn(), generatePdf: vi.fn(), autoGenerateFinalReport: vi.fn(),
+        getCurrentPdfArtifact: vi.fn().mockResolvedValue(artifactFor(canonical.id, "uploaded", "synced")) });
+      withConfiguredDataDefinition(generated, api); mockObjectUrls();
+      const user = userEvent.setup(); renderApp(api);
+      await user.click(await screen.findByRole("button", { name: "Open Report" }));
+      await user.click(await within(await screen.findByLabelText("Optional Human Review")).findByRole("button", { name: "Review & Approve 9 Captures" }));
+      await screen.findByRole("heading", { name: "Review & approve 9 captures" });
+      expect(backNavigation()).toHaveTextContent("← September 2026");
+      await user.click(backNavigation());
+      expect(await screen.findByLabelText("Optional Human Review")).toBeInTheDocument();
+      expect(api.approveImportedScreenshot).not.toHaveBeenCalled();
+      expect(api.autoGenerateFinalReport).not.toHaveBeenCalled();
+    });
     it("keeps Review & Approve as optional QA after the automatic report; approving does not generate again", async () => {
       const { canonical, types } = capturedNine();
       const generated = { ...machineValidated(canonical), status: "generated" as const, version: 13 };
@@ -948,6 +972,109 @@ describe("extension report workflow", () => {
     const metadata = screen.getByText("Version").parentElement!;
     expect(within(metadata).getByText("2")).toBeInTheDocument();
   });
+  describe("Back navigation on report screens (only navigates; nothing is deleted, restarted or saved)", () => {
+    afterEach(() => { vi.unstubAllGlobals(); });
+    it("6, 15, 16, 17. Report → its client page; the same report is listed there and nothing was changed", async () => {
+      const api = mockApi({ listReportDrafts: vi.fn().mockResolvedValue([report]) });
+      const close = vi.fn(); vi.stubGlobal("close", close);
+      const user = userEvent.setup(); renderApp(api);
+      await user.click(await screen.findByRole("button", { name: "Open Report" }));
+      await screen.findByText("Next required capture");
+      expect(backNavigation()).toHaveTextContent("← Orion Supplements");
+      expect(backNavigation()).toHaveClass("text-button");
+      await user.click(backNavigation());
+      const detail = await screen.findByRole("main", { name: "Client Detail" });
+      expect(within(detail).getByRole("heading", { name: "Orion Supplements" })).toBeInTheDocument();
+      expect(within(screen.getByRole("region", { name: "Reports" })).getByText("August 2026").closest("li")).toHaveTextContent("In progress");
+      expect(backNavigation()).toHaveTextContent("← Clients");
+      expect(window.sessionStorage.getItem("tention.active-report-id")).toBeNull();
+      for (const mutation of [api.deleteReportDraft, api.deleteClientReport, api.deleteClient, api.applyEvent, api.createReportDraft, api.uploadScreenshotImage, api.saveClientReportTargets]) expect(mutation).not.toHaveBeenCalled();
+      expect(close).not.toHaveBeenCalled();
+    });
+
+    it("10 + 11. Advanced / Debug (with its diagnostics) → the report: Back collapses it and keeps the report open", async () => {
+      const api = mockApi({ listReportDrafts: vi.fn().mockResolvedValue([report]) });
+      const user = userEvent.setup(); renderApp(api);
+      await user.click(await screen.findByRole("button", { name: "Open Report" }));
+      await user.click(screen.getByRole("button", { name: "Show Advanced / Debug" }));
+      expect(await screen.findByText("Toolbar capture diagnostics")).toBeInTheDocument();
+      const debugBack = within(screen.getByText("Toolbar capture diagnostics").closest(".advanced-content") as HTMLElement).getByRole("button", { name: "← August 2026" });
+      await user.click(debugBack);
+      expect(screen.queryByText("Toolbar capture diagnostics")).toBeNull();
+      expect(screen.getByRole("button", { name: "Show Advanced / Debug" })).toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: "Orion Supplements" })).toBeInTheDocument();
+      expect(api.applyEvent).not.toHaveBeenCalled();
+    });
+
+    it("8. Manual Capture → the report, without capturing or saving anything", async () => {
+      const captureService: CaptureService = { getActiveTab: vi.fn(), captureVisibleTab: vi.fn() };
+      const api = mockApi({ listReportDrafts: vi.fn().mockResolvedValue([report]) });
+      const user = userEvent.setup(); renderApp(api, captureService);
+      await user.click(await screen.findByRole("button", { name: "Open Report" }));
+      await user.click(screen.getByRole("button", { name: "Start Report" }));
+      expect(await screen.findByText("Step 1 of 2")).toBeInTheDocument();
+      expect(backNavigation()).toHaveTextContent("← August 2026");
+      await user.click(backNavigation());
+      expect(await screen.findByRole("button", { name: "Start Report" })).toBeInTheDocument();
+      expect(captureService.captureVisibleTab).not.toHaveBeenCalled();
+      expect(api.uploadScreenshotImage).not.toHaveBeenCalled();
+      // Start Report again resumes at the same next section: Back reset nothing.
+      await user.click(screen.getByRole("button", { name: "Start Report" }));
+      expect(await screen.findByText("Step 1 of 2")).toBeInTheDocument();
+    });
+
+    it("9. Capture Review → the report, without completing review", async () => {
+      const awaitingReview = { ...runnerReport(runnerScreenshotTypes), status: "draft" as const, version: 10 };
+      const api = mockApi({ listReportDrafts: vi.fn().mockResolvedValue([awaitingReview]), getReportDraft: vi.fn().mockResolvedValue(awaitingReview) });
+      const user = userEvent.setup(); renderApp(api);
+      await user.click(await screen.findByRole("button", { name: "Open Report" }));
+      await user.click(screen.getByRole("button", { name: "Review Report" }));
+      await screen.findByRole("button", { name: "Complete Capture Review" });
+      expect(backNavigation()).toHaveTextContent("← July 2026");
+      await user.click(backNavigation());
+      expect(await screen.findByLabelText("Capture Review")).toHaveTextContent("Review required");
+      expect(api.applyEvent).not.toHaveBeenCalled();
+    });
+
+    it("9. Saved capture review → the report, without approving", async () => {
+      const canonical = runnerReport();
+      canonical.screenshots = [{ id: "imported-overview", clientId: canonical.client.id, reportMonth: canonical.reportMonth, type: "overview", capturedAt: NOW.toISOString(), sourceUrl: "https://www.klaviyo.com/dashboard", width: 10, height: 10, approved: false, approvedAt: null, captureOrigin: "live_acceptance_import", periodConfirmed: true, storageKey: `reports/${canonical.id}/overview/imported-overview.png`, mimeType: "image/png", byteSize: 10, sha256: "a".repeat(64), sourceProof: createScreenshotSourceProof("overview", canonical.period) }];
+      const api = mockApi({ listReportDrafts: vi.fn().mockResolvedValue([canonical]), getReportDraft: vi.fn().mockResolvedValue(canonical), getPendingImportedScreenshotImage: vi.fn().mockResolvedValue(new Blob(["png"])), approveImportedScreenshot: vi.fn() });
+      mockObjectUrls();
+      const user = userEvent.setup(); renderApp(api);
+      await user.click(await screen.findByRole("button", { name: "Open Report" }));
+      await user.click(await screen.findByRole("button", { name: "Review saved capture" }));
+      await screen.findByRole("heading", { name: "Review saved Executive Summary" });
+      expect(backNavigation()).toHaveTextContent("← July 2026");
+      await user.click(backNavigation());
+      expect(await screen.findByRole("button", { name: "Review saved capture" })).toBeInTheDocument();
+      expect(api.approveImportedScreenshot).not.toHaveBeenCalled();
+    });
+
+    it("13. a report that is still loading has ← Clients, and a late answer does not reopen it", async () => {
+      let answer: (value: ReportDraft) => void = () => undefined;
+      const api = mockApi({ listReportDrafts: vi.fn().mockResolvedValue([report]), getReportDraft: vi.fn(() => new Promise<ReportDraft>((resolve) => { answer = resolve; })) });
+      const user = userEvent.setup(); renderApp(api);
+      await user.click(await screen.findByRole("button", { name: "Open Report" }));
+      expect(await screen.findByText("Loading report…")).toBeInTheDocument();
+      expect(backNavigation()).toHaveTextContent("← Clients");
+      await user.click(backNavigation());
+      expect(await screen.findByRole("heading", { name: "Clients" })).toBeInTheDocument();
+      await act(async () => { answer(report); });
+      expect(screen.getByRole("heading", { name: "Clients" })).toBeInTheDocument();
+      expect(screen.queryByText("Next required capture")).toBeNull();
+      expect(window.sessionStorage.getItem("tention.active-report-id")).toBeNull();
+    });
+
+    it("13. a report that cannot be loaded leaves the user on Clients with a way forward, never a dead end", async () => {
+      const api = mockApi({ listReportDrafts: vi.fn().mockResolvedValue([report]), getReportDraft: vi.fn().mockRejectedValue(new ApiError("DATABASE_UNAVAILABLE", "down", 500)) });
+      const user = userEvent.setup(); renderApp(api);
+      await user.click(await screen.findByRole("button", { name: "Open Report" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent("The report could not be loaded.");
+      expect(screen.getByRole("heading", { name: "Clients" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Open Report" })).toBeEnabled();
+    });
+  });
 });
 
 describe("capture workflow cross-section safety", () => {
@@ -969,6 +1096,27 @@ describe("capture workflow cross-section safety", () => {
     vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((callback) => callback?.(new Blob(["crop"], { type: "image/png" })));
   });
   afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
+
+  it("8. Manual Capture with a taken but unsaved screenshot asks before Back discards it", async () => {
+    const captureService: CaptureService = {
+      getActiveTab: vi.fn().mockResolvedValue({ sourceUrl: "https://www.klaviyo.com/dashboard", isKlaviyo: true }),
+      captureVisibleTab: vi.fn().mockResolvedValue({ sourceUrl: "https://www.klaviyo.com/dashboard", isKlaviyo: true, dataUrl: "data:image/png;base64,AAAA" }),
+    };
+    const api = mockApi({ listReportDrafts: vi.fn().mockResolvedValue([report]) });
+    const user = userEvent.setup(); renderApp(api, captureService);
+    await user.click(await screen.findByRole("button", { name: "Open Report" }));
+    await user.click(screen.getByRole("button", { name: "Start Report" }));
+    await user.click(await screen.findByRole("button", { name: "Capture Manually" }));
+    expect(await screen.findByAltText("Captured browser tab")).toBeInTheDocument();
+    await user.click(backNavigation());
+    const dialog = screen.getByRole("alertdialog", { name: "Discard this unsaved screenshot?" });
+    await user.click(within(dialog).getByRole("button", { name: "Keep Editing" }));
+    expect(screen.getByAltText("Captured browser tab")).toBeInTheDocument();
+    await user.click(backNavigation());
+    await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Discard & Go Back" }));
+    expect(await screen.findByRole("button", { name: "Start Report" })).toBeInTheDocument();
+    expect(api.uploadScreenshotImage).not.toHaveBeenCalled();
+  });
 
   async function cropAndConfirm(user: ReturnType<typeof userEvent.setup>, confirm = true, confirmationName = "I confirm this screenshot shows the selected report period.") {
     const image = await screen.findByAltText("Captured browser tab");
@@ -1863,6 +2011,125 @@ describe("client onboarding (phase 1) before monthly reports (phase 2)", () => {
     expect(vi.mocked(api.saveClientReportTargets).mock.calls.length).toBe(saves);
   });
 
+  describe("Back navigation: one hierarchy, Clients → Client → Setup / Create Report / Report → report screens", () => {
+    const october = (): ReportDraft => ({ ...report, id: "d1111111-1111-4111-8111-111111111111", client: clientReportSnapshot(readySteven()), reportMonth: { year: 2026, month: 10 }, period: { startDate: "2026-10-01", endDate: "2026-10-31", previousStartDate: "2026-09-01", previousEndDate: "2026-09-30" }, status: "captures_incomplete" });
+    function start(drafts: ReportDraft[] = []) {
+      const state = backend([readySteven(), club()], drafts);
+      state.api.getReportDraft = vi.fn(async (id: string) => structuredClone(state.reports.find((draft) => draft.id === id)!)) as ApiClient["getReportDraft"];
+      const close = vi.fn(); vi.stubGlobal("close", close);
+      const user = userEvent.setup(); renderOnboarding(state.api);
+      return { ...state, user, close };
+    }
+    afterEach(() => { vi.unstubAllGlobals(); window.sessionStorage.clear(); });
+    const openSteven = async (user: ReturnType<typeof userEvent.setup>) => { await user.click(await screen.findByRole("button", { name: "Steven Dann READY" })); await screen.findByRole("main", { name: "Client Detail" }); };
+    const noMutations = (api: ApiClient) => { for (const mutation of [api.deleteReportDraft, api.deleteClientReport, api.deleteClient, api.createReportDraft, api.saveClientReportTargets, api.uploadScreenshotImage, api.applyEvent]) expect(mutation).not.toHaveBeenCalled(); };
+
+    it("1. the root Clients screen has no Back; every screen below it has exactly one", async () => {
+      const { user } = start();
+      await screen.findByRole("button", { name: "Steven Dann READY" });
+      expect(screen.queryByRole("navigation", { name: "Back navigation" })).toBeNull();
+      await openSteven(user);
+      expect(backNavigation()).toBeInTheDocument();
+    });
+
+    it("2 + 17. Client detail → Clients, without closing the panel", async () => {
+      const { api, user, close } = start();
+      await openSteven(user);
+      expect(backNavigation()).toHaveTextContent("← Clients");
+      await user.click(backNavigation());
+      expect(await screen.findByRole("heading", { name: "Clients" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Steven Dann READY" })).toBeInTheDocument();
+      noMutations(api); expect(close).not.toHaveBeenCalled();
+    });
+
+    it("3. Add Client → Clients, adding nothing", async () => {
+      const { api, user } = start();
+      await user.click(await screen.findByRole("button", { name: "+ Add New Client" }));
+      await user.type(screen.getByLabelText("Client Name"), "Arozen");
+      expect(backNavigation()).toHaveTextContent("← Clients");
+      await user.click(backNavigation());
+      expect(await screen.findByRole("heading", { name: "Clients" })).toBeInTheDocument();
+      expect(api.createClient).not.toHaveBeenCalled();
+    });
+
+    it("4 + 12 + 14. Edit Client Setup (its source verification and Advanced / Debug) → the same client, still READY", async () => {
+      const { api, user } = start();
+      await openSteven(user);
+      await user.click(screen.getByRole("button", { name: "Edit Client Setup" }));
+      await screen.findByRole("main", { name: "Client Setup" });
+      expect(backNavigation()).toHaveTextContent("← Steven Dann");
+      await user.click(backNavigation());
+      const detail = await screen.findByRole("main", { name: "Client Detail" });
+      expect(within(detail).getByRole("heading", { name: "Steven Dann" })).toBeInTheDocument();
+      expect(within(detail).getByText("READY")).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Advanced / Debug" }));
+      await screen.findByRole("main", { name: "Client Setup" });
+      expect(backNavigation()).toHaveTextContent("← Steven Dann");
+      await user.click(backNavigation());
+      expect(await screen.findByRole("main", { name: "Client Detail" })).toBeInTheDocument();
+      noMutations(api);
+    });
+
+    it("5. Create Report → the client, creating nothing", async () => {
+      const { api, user } = start();
+      await openSteven(user);
+      await user.click(screen.getByRole("button", { name: "Create New Report" }));
+      await screen.findByRole("button", { name: "Create & Start Automatic Capture" });
+      expect(backNavigation()).toHaveTextContent("← Steven Dann");
+      await user.click(backNavigation());
+      expect(await screen.findByRole("main", { name: "Client Detail" })).toBeInTheDocument();
+      noMutations(api);
+    });
+
+    it("6, 14, 15. Report (opened from its client) → that client; the selected client and report stay correct", async () => {
+      const { api, user } = start([october(), { ...october(), id: "d2222222-2222-4222-8222-222222222222", client: clientReportSnapshot(club()) }]);
+      await openSteven(user);
+      const openOctober = async () => user.click(within(within(screen.getByRole("region", { name: "Reports" })).getByText("October 2026").closest("li")!).getByRole("button", { name: "Open Report" }));
+      await openOctober();
+      expect(await screen.findByRole("button", { name: "← Steven Dann" })).toBe(backNavigation());
+      await user.click(backNavigation());
+      const detail = await screen.findByRole("main", { name: "Client Detail" });
+      expect(within(detail).getByRole("heading", { name: "Steven Dann" })).toBeInTheDocument();
+      // Reopening the same report works: Back changed nothing.
+      await openOctober();
+      await screen.findByRole("button", { name: "← Steven Dann" });
+      expect(vi.mocked(api.getReportDraft).mock.calls.map(([id]) => id)).toEqual(["d1111111-1111-4111-8111-111111111111", "d1111111-1111-4111-8111-111111111111"]);
+      noMutations(api);
+    });
+
+    it("7, 17, 18. full chain Clients → Client → Create → Automatic Capture → back up again; a running capture is never left silently", async () => {
+      const { api, user, close, reports } = start();
+      await openSteven(user);
+      await user.click(screen.getByRole("button", { name: "Create New Report" }));
+      await user.click(await screen.findByRole("button", { name: "Create & Start Automatic Capture" }));
+      await screen.findByRole("heading", { name: "Automatic capture running" });
+      // Automatic Capture → the report: the header shortcut is hidden and Back asks first.
+      expect(screen.queryByRole("button", { name: "Clients" })).toBeNull();
+      expect(backNavigation()).toHaveTextContent("← October 2026");
+      await user.click(backNavigation());
+      const dialog = screen.getByRole("alertdialog", { name: "Stop automatic capture?" });
+      expect(dialog).toHaveTextContent("Every saved section stays on the report");
+      await user.click(within(dialog).getByRole("button", { name: "Keep Capturing" }));
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      expect(screen.getByRole("heading", { name: "Automatic capture running" })).toBeInTheDocument();
+      await user.click(backNavigation());
+      await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Stop & Go Back" }));
+      // The run stops between sections and returns to the same report on its own.
+      expect(await screen.findByRole("button", { name: "← Steven Dann" }, { timeout: 5000 })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Automatic Capture/ })).toBeInTheDocument();
+      expect(reports).toHaveLength(1);
+      // Report → Client → Clients.
+      await user.click(backNavigation());
+      await screen.findByRole("main", { name: "Client Detail" });
+      expect(within(screen.getByRole("region", { name: "Reports" })).getByText("October 2026").closest("li")).not.toHaveTextContent("Not created");
+      await user.click(backNavigation());
+      expect(await screen.findByRole("heading", { name: "Clients" })).toBeInTheDocument();
+      expect(api.createReportDraft).toHaveBeenCalledTimes(1);
+      expect(api.deleteReportDraft).not.toHaveBeenCalled(); expect(api.deleteClientReport).not.toHaveBeenCalled();
+      expect(close).not.toHaveBeenCalled();
+    });
+  });
+
   describe("Delete Report in a client's Reports list (one month only)", () => {
     const monthReport = (id: string, month: number, status: ReportDraft["status"]): ReportDraft => ({ ...report, id, client: clientReportSnapshot(readySteven()), reportMonth: { year: 2026, month: month as ReportDraft["reportMonth"]["month"] }, status });
     const october = () => monthReport("55555555-5555-4555-8555-555555555555", 10, "generated");
@@ -2291,7 +2558,13 @@ describe("client onboarding (phase 1) before monthly reports (phase 2)", () => {
       await user.click(screen.getByRole("button", { name: "Create New Report" }));
       await user.click(await screen.findByRole("button", { name: "Create & Start Automatic Capture" }));
       await waitFor(() => expect(api.createReportDraft).toHaveBeenCalledWith(expect.objectContaining({ client: { id: "steven-dann" }, reportMonth: { year: 2026, month: 10 } })));
-      await user.click(await screen.findByRole("button", { name: "Clients" }));
+      // The automatic run started by itself; leaving it goes through its own Back, which asks before stopping it.
+      await screen.findByRole("heading", { name: /Automatic capture (running|paused|finished)/ });
+      expect(screen.queryByRole("button", { name: "Clients" })).toBeNull();
+      await user.click(screen.getByRole("button", { name: "← October 2026" }));
+      const stop = screen.queryByRole("alertdialog", { name: "Stop automatic capture?" });
+      if (stop) await user.click(within(stop).getByRole("button", { name: "Stop & Go Back" }));
+      await user.click(await screen.findByRole("button", { name: "Clients" }, { timeout: 5000 }));
       await waitFor(() => expect(recentRow("Steven Dann", "October 2026")).not.toBeNull());
       expect(within(recentRow("Steven Dann", "October 2026")!).getByRole("button", { name: "Open Report" })).toBeInTheDocument();
     });

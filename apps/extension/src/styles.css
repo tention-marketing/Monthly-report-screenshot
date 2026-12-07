@@ -34,6 +34,8 @@ legend { padding: 0 5px; font-size: 13px; font-weight: 800; }
 .primary { min-height: 43px; border: 0; border-radius: 9px; color: #fff; background: #1e6148; font-weight: 800; }
 .secondary { width: 100%; min-height: 40px; margin-top: 8px; border: 1px solid #9ba6a0; border-radius: 9px; color: #245d48; background: #fff; font-weight: 750; }
 .text-button { border: 0; color: #245d48; background: transparent; font-weight: 750; }
+.back-navigation { display: flex; margin: 0 0 8px; }
+.back-navigation .text-button { text-align: left; overflow-wrap: anywhere; }
 .notice { margin: 12px; padding: 12px 14px; border-radius: 9px; }
 .error-notice { border: 1px solid #f0b8b2; color: #8f2119; background: #fff4f2; }
 .success-notice { margin: 0; border: 1px solid #b9dbc9; color: #17633f; background: #eff9f2; }

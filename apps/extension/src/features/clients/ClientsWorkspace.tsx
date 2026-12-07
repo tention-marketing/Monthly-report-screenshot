@@ -11,6 +11,7 @@ import { DEFAULT_DRAFT_SECTION_CONFIGURATION } from "../create-report/defaults.j
 import { formatCalendarRange, formatReportMonth, getCompletedMonthOptions, normalizeSelectedMonth, parseMonthValue, toMonthValue } from "../../lib/dates/month-options.js";
 import { klaviyoAccountEvidence, type AccountIdentity } from "./account-evidence.js";
 import { ClientTargetEditor, cleanTargetInput, supportedCurrencies, supportedTimeZones, targetInput } from "./client-targets.js";
+import { BackNavigation } from "../navigation/BackNavigation.js";
 
 /**
  * Client onboarding (phase 1) is separate from monthly reports (phase 2): a client is added once, its Klaviyo account
@@ -88,10 +89,12 @@ export function ClientsWorkspace({ api, connected, now, discovery, initialClient
     void reload();
   };
 
+  /** The parent label of a client's sub-screens while they load ("← Arozen"), from the list already on screen. */
+  const clientLabel = (clientId: string) => setups?.find((setup) => setup.clientId === clientId)?.name ?? "Client";
   if (view.kind === "add") return <AddClient api={api} onCancel={back} onAdded={(summary) => { setDeletedClientIds((current) => current.filter((clientId) => clientId !== summary.clientId)); setClientNotice(null); void reload(); setView({ kind: "setup", clientId: summary.clientId }); }} onOpenExisting={(clientId) => setView({ kind: "detail", clientId })} />;
-  if (view.kind === "setup") return <ClientSetup api={api} clientId={view.clientId} discovery={discovery} advancedOpen={view.advanced ?? false} onBack={() => setView({ kind: "detail", clientId: view.clientId })} onCreateReport={() => setView({ kind: "create", clientId: view.clientId })} />;
+  if (view.kind === "setup") return <ClientSetup api={api} clientId={view.clientId} parentLabel={clientLabel(view.clientId)} discovery={discovery} advancedOpen={view.advanced ?? false} onBack={() => setView({ kind: "detail", clientId: view.clientId })} onCreateReport={() => setView({ kind: "create", clientId: view.clientId })} />;
   if (view.kind === "detail") return <ClientDetail api={api} clientId={view.clientId} now={now} reportSync={reportSync} onReportDeleted={onReportDeleted} onClientDeleted={clientDeleted} onBack={back} onEdit={() => setView({ kind: "setup", clientId: view.clientId })} onAdvanced={() => setView({ kind: "setup", clientId: view.clientId, advanced: true })} onCreateReport={() => setView({ kind: "create", clientId: view.clientId })} onOpenReport={onOpenReport} />;
-  if (view.kind === "create") return <CreateMonthlyReport api={api} clientId={view.clientId} now={now} onBack={() => setView({ kind: "detail", clientId: view.clientId })} onCreated={(report) => onReportCreated(report, { autoStart: true })} onOpenReport={onOpenReport} />;
+  if (view.kind === "create") return <CreateMonthlyReport api={api} clientId={view.clientId} parentLabel={clientLabel(view.clientId)} now={now} onBack={() => setView({ kind: "detail", clientId: view.clientId })} onCreated={(report) => onReportCreated(report, { autoStart: true })} onOpenReport={onOpenReport} />;
 
   return <section className="card" aria-label="Clients">
     <div className="section-heading"><div><p className="kicker">Tention Reports</p><h1>Clients</h1></div></div>
@@ -121,6 +124,7 @@ function AddClient({ api, onCancel, onAdded, onOpenExisting }: { api: ApiClient;
     } finally { setBusy(false); }
   }
   return <section className="card" aria-label="Add New Client">
+    <BackNavigation label="Clients" onBack={onCancel} disabled={busy} />
     <p className="kicker">Add new client · Step 1</p><h1>Client Name</h1>
     <form onSubmit={(event) => void submit(event)}>
       <label>Client Name<input value={name} onChange={(event) => setName(event.target.value)} placeholder="Client name" autoFocus /></label>
@@ -145,7 +149,7 @@ const METRIC_ERROR: Record<MetricErrorCode, { title: string; message: string }> 
   INVALID_PROVIDER_METRIC_ID: { title: "INVALID_PROVIDER_METRIC_ID", message: "Enter only the Klaviyo metric ID, not the full URL." },
 };
 
-function ClientSetup({ api, clientId, discovery, advancedOpen, onBack, onCreateReport }: { api: ApiClient; clientId: string; discovery: ClientSetupDiscovery; advancedOpen: boolean; onBack(): void; onCreateReport(): void }) {
+function ClientSetup({ api, clientId, parentLabel, discovery, advancedOpen, onBack, onCreateReport }: { api: ApiClient; clientId: string; parentLabel: string; discovery: ClientSetupDiscovery; advancedOpen: boolean; onBack(): void; onCreateReport(): void }) {
   const [summary, setSummary] = useState<ClientSetupSummary | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [items, setItems] = useState<Partial<Record<ClientSetupItemKey, ItemState>>>({});
@@ -386,7 +390,7 @@ function ClientSetup({ api, clientId, discovery, advancedOpen, onBack, onCreateR
     catch (caught) { setAdvancedError(failure(caught, "The client configuration could not be saved.")); }
   }
 
-  if (!summary) return <section className="card"><button className="text-button" onClick={onBack}>← Back</button>{loadError ? <p role="alert" className="field-error">{loadError}</p> : <p className="loading">Loading client setup…</p>}</section>;
+  if (!summary) return <section className="card"><BackNavigation label={parentLabel} onBack={onBack} />{loadError ? <p role="alert" className="field-error">{loadError}</p> : <p className="loading">Loading client setup…</p>}</section>;
   const profile = summary.setup.profile;
   const review = summary.setup.businessReview;
   const verifying = Object.values(items).some((state) => state?.busy);
@@ -406,7 +410,7 @@ function ClientSetup({ api, clientId, discovery, advancedOpen, onBack, onCreateR
 
   return <main aria-label="Client Setup">
     <section className="card">
-      <button className="text-button" onClick={onBack}>← {name}</button>
+      <BackNavigation label={name} onBack={onBack} />
       <p className="kicker">Client setup</p><h1>{name}</h1>
       <ul className="checklist setup-checklist" aria-label="Client setup checklist">{CLIENT_SETUP_ITEMS.map(({ key, label }) => {
         const blocker = blockerFor(key);
@@ -576,7 +580,7 @@ function ClientDetail({ api, clientId, now, reportSync, onReportDeleted, onClien
         : `${summary.name} could not be deleted. Nothing was deleted.`);
     } finally { setDeletingClient(false); }
   };
-  if (!summary) return <section className="card"><button className="text-button" onClick={onBack}>← Clients</button>{error ? <p role="alert" className="field-error">{error}</p> : <p className="loading">Loading client…</p>}</section>;
+  if (!summary) return <section className="card"><BackNavigation label="Clients" onBack={onBack} />{error ? <p role="alert" className="field-error">{error}</p> : <p className="loading">Loading client…</p>}</section>;
   const profile = summary.setup.profile;
   const ready = summary.status === "READY";
   const metricLabel = profile?.conversionMetric.label ?? "Placed Order";
@@ -587,7 +591,7 @@ function ClientDetail({ api, clientId, now, reportSync, onReportDeleted, onClien
   const verified = (item: ClientSetupItemKey) => summary.blockers.some((blocker) => blocker.item === item) ? "Not verified" : "Verified";
   return <main aria-label="Client Detail">
     <section className="card">
-      <button className="text-button" onClick={onBack}>← Clients</button>
+      <BackNavigation label="Clients" onBack={onBack} />
       <h1>{summary.name}</h1>
       <div className="period-preview client-facts">
         <span>Setup<strong className={`setup-status ${summary.status.toLowerCase()}`}>{STATUS_LABEL[summary.status]}</strong></span>
@@ -640,7 +644,7 @@ function reportStatusLabel(status: ReportDraft["status"]): string {
   return status === "generated" ? "Generated" : status === "auto_validated" ? "Validated" : status === "failed" ? "Failed" : status === "generating" ? "Generating" : "In progress";
 }
 
-function CreateMonthlyReport({ api, clientId, now, onBack, onCreated, onOpenReport }: { api: ApiClient; clientId: string; now: () => Date; onBack(): void; onCreated(report: ReportDraft): void; onOpenReport(id: string): void }) {
+function CreateMonthlyReport({ api, clientId, parentLabel, now, onBack, onCreated, onOpenReport }: { api: ApiClient; clientId: string; parentLabel: string; now: () => Date; onBack(): void; onCreated(report: ReportDraft): void; onOpenReport(id: string): void }) {
   const [summary, setSummary] = useState<ClientSetupSummary | null>(null);
   const [reportMonth, setReportMonth] = useState<ReportMonth | null>(null);
   const [busy, setBusy] = useState(false);
@@ -652,7 +656,7 @@ function CreateMonthlyReport({ api, clientId, now, onBack, onCreated, onOpenRepo
   const options = useMemo(() => timeZone ? getCompletedMonthOptions(now(), timeZone, 24) : [], [now, timeZone]);
   useEffect(() => { setReportMonth((selected) => normalizeSelectedMonth(selected, options)); }, [options]);
   const period = reportMonth ? options.find(({ month }) => toMonthValue(month) === toMonthValue(reportMonth))?.period : null;
-  if (!summary) return <section className="card"><button className="text-button" onClick={onBack}>← Back</button>{error ? <p role="alert" className="field-error">{error}</p> : <p className="loading">Loading…</p>}</section>;
+  if (!summary) return <section className="card"><BackNavigation label={parentLabel} onBack={onBack} />{error ? <p role="alert" className="field-error">{error}</p> : <p className="loading">Loading…</p>}</section>;
   const blockers = missing.length ? missing : summary.blockers;
   const ready = summary.status === "READY" && missing.length === 0;
 
@@ -673,7 +677,7 @@ function CreateMonthlyReport({ api, clientId, now, onBack, onCreated, onOpenRepo
   }
 
   return <section className="card" aria-label="Create Monthly Report">
-    <button className="text-button" onClick={onBack}>← {summary.name}</button>
+    <BackNavigation label={summary.name} onBack={onBack} />
     <p className="kicker">Create monthly report</p>
     <div className="period-preview"><span>Client<strong>{summary.name}</strong></span></div>
     <label>Report Month<select aria-label="Report Month" value={reportMonth ? toMonthValue(reportMonth) : ""} onChange={(event) => setReportMonth(parseMonthValue(event.target.value))} disabled={!options.length}>

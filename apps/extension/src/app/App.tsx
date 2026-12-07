@@ -20,6 +20,7 @@ import {
   formatCalendarRange, formatReportMonth, toMonthValue,
 } from "../lib/dates/month-options.js";
 import { ClientTargetEditor, supportedTimeZones, targetInput } from "../features/clients/client-targets.js";
+import { BackNavigation } from "../features/navigation/BackNavigation.js";
 import { ClientsWorkspace, missingItemLabel, type ClientSetupDiscovery, type DeletedClient, type ReportSync } from "../features/clients/ClientsWorkspace.js";
 import type { ConversionMetricSourceResult, DeliverabilitySourceRequest, DeliverabilitySourceResult } from "../features/klaviyo-navigation/client-setup-sources.js";
 import { discoverBusinessReview, discoverSubscriberGrowthSource, getSessionStorageUsage, reportSubscriberGrowthSourcePersisted, takeConversionMetricSource, verifyDeliverabilitySource, watchVerifiedConversionMetricSource, watchVerifiedSubscriberGrowthSource } from "../features/automatic-capture/auto-capture-service.js";
@@ -165,10 +166,14 @@ export function App({ api, captureService = unavailableCaptureService, navigatio
   }, [api]);
   useEffect(() => { void connect(); }, [connect]);
 
+  // "← Clients" while a report is loading abandons that open: a late answer is ignored, nothing else changes.
+  const openRequest = useRef(0);
   const openReport = useCallback(async (id: string) => {
+    const request = ++openRequest.current;
     setLoadingReport(true); setError(null);
-    try { const loaded = await api.getReportDraft(id); setReport(loaded); setReturnToClientId(null); writeSessionValue(ACTIVE_REPORT_STORAGE_KEY, loaded.id); }
+    try { const loaded = await api.getReportDraft(id); if (request !== openRequest.current) return; setReport(loaded); setReturnToClientId(null); writeSessionValue(ACTIVE_REPORT_STORAGE_KEY, loaded.id); }
     catch (caught) {
+      if (request !== openRequest.current) return;
       if (caught instanceof ApiError && (caught.code === "REPORT_NOT_FOUND" || caught.status === 404)) {
         // A stale link or a report deleted elsewhere: drop it everywhere and return to its client when known.
         const clientId = recentRef.current.find((item) => item.id === id)?.client.id ?? null;
@@ -178,8 +183,13 @@ export function App({ api, captureService = unavailableCaptureService, navigatio
         await reconcileRemovedReport(id, clientId);
       } else setError("The report could not be loaded.");
     }
-    finally { setLoadingReport(false); }
+    finally { if (request === openRequest.current) setLoadingReport(false); }
   }, [api, reconcileRemovedReport]);
+  const cancelOpenReport = useCallback(() => { openRequest.current += 1; writeSessionValue(ACTIVE_REPORT_STORAGE_KEY, null); setLoadingReport(false); }, []);
+  /** Report → its client page. Only navigates: the report, its captures and the client stay exactly as they are. */
+  const backToClient = useCallback((clientId: string) => { writeSessionValue(ACTIVE_REPORT_STORAGE_KEY, null); setReturnToClientId(clientId); setReport(null); }, []);
+  /** An automatic capture run is in progress: leaving goes through its own Back (which asks first), never the header. */
+  const [automaticRunActive, setAutomaticRunActive] = useState(false);
   useEffect(() => {
     if (connection !== "connected" || report || loadingReport) return;
     const reportId = readSessionValue(ACTIVE_REPORT_STORAGE_KEY);
@@ -215,12 +225,12 @@ export function App({ api, captureService = unavailableCaptureService, navigatio
   return <div className="app-shell">
     <header className="brand-row">
       <div><p className="eyebrow">Tention Reports</p><span className={`connection ${connection}`}>{connection === "checking" ? "Checking API…" : connection === "connected" ? "Connected" : "API unavailable"}</span></div>
-      {report && <button className="text-button" onClick={startNewReport}>Clients</button>}
+      {report && !automaticRunActive && <button className="text-button" onClick={startNewReport}>Clients</button>}
     </header>
     {connection === "unavailable" && <section className="notice error-notice"><p>The reporting API could not be reached.</p><button onClick={() => void connect()}>Retry connection</button></section>}
     {error && <p role="alert" className="notice error-notice">{error}</p>}
-    {loadingReport ? <p className="loading">Loading report…</p> : report
-      ? <ReportDetail api={api} captureService={captureService} navigationService={navigationService} automaticCaptureService={automaticCaptureService} discoverBusinessReviewSource={discoverBusinessReviewSource} subscriberGrowthSource={subscriberGrowthSource} watchToolbarClick={watchToolbarClick} report={report} autoStart={autoStartReportId === report.id} onAutoStarted={() => setAutoStartReportId(null)} onReport={(updated) => { setReport(updated); writeSessionValue(ACTIVE_REPORT_STORAGE_KEY, updated.id); }} onStartNew={startNewReport} onRequestDelete={requestReportDeletion} />
+    {loadingReport ? <section className="card"><BackNavigation label="Clients" onBack={cancelOpenReport} /><p className="loading">Loading report…</p></section> : report
+      ? <ReportDetail api={api} captureService={captureService} navigationService={navigationService} automaticCaptureService={automaticCaptureService} discoverBusinessReviewSource={discoverBusinessReviewSource} subscriberGrowthSource={subscriberGrowthSource} watchToolbarClick={watchToolbarClick} report={report} autoStart={autoStartReportId === report.id} onAutoStarted={() => setAutoStartReportId(null)} onReport={(updated) => { setReport(updated); writeSessionValue(ACTIVE_REPORT_STORAGE_KEY, updated.id); }} onStartNew={startNewReport} onBackToClient={() => backToClient(report.client.id)} onAutomaticRunActive={setAutomaticRunActive} onRequestDelete={requestReportDeletion} />
       : <Home api={api} connected={connection === "connected"} recent={recent} notice={notice} now={now} discovery={discovery} reportSync={reportSync} returnToClientId={returnToClientId} onReportDeleted={(deleted) => { setNotice(null); void reconcileRemovedReport(deleted.id, deleted.client.id); }} onClientDeleted={(deleted) => void reconcileRemovedClient(deleted)} onCreated={(created, options) => { if (options.autoStart) setAutoStartReportId(created.id); setReport(created); writeSessionValue(ACTIVE_REPORT_STORAGE_KEY, created.id); setRecent((items) => [created, ...items.filter((item) => item.id !== created.id)]); }} onOpen={openReport} onRequestDelete={requestReportDeletion} />}
     {deleteTarget && <ReportDeleteDialog report={deleteTarget} confirmation={deleteConfirmation} busy={deleteBusy} error={deleteError} onConfirmation={setDeleteConfirmation} onCancel={cancelReportDeletion} onDelete={() => void deleteReport()} />}
   </div>;
@@ -245,7 +255,7 @@ function RecentReports({ reports, onOpen, onRequestDelete }: { reports: ReportDr
   return <section className="card"><h2>Recent Reports</h2>{reports.length === 0 ? <p className="empty">No reports yet.</p> : <ul className="recent-list">{reports.map((report) => <li key={report.id}><div className="recent-report"><strong>{report.client.name}</strong><span>{formatReportMonth(report.reportMonth)} · {humanize(report.status)}</span><small>Updated {new Date(report.updatedAt).toLocaleString()}</small></div><div className="recent-actions"><button onClick={() => onOpen(report.id)}>Open Report</button><button className="danger" onClick={() => onRequestDelete(report)}>Delete Report</button></div></li>)}</ul>}</section>;
 }
 
-function ReportDetail({ api, captureService, navigationService, automaticCaptureService, discoverBusinessReviewSource, subscriberGrowthSource, watchToolbarClick, report, autoStart = false, onAutoStarted, onReport, onStartNew, onRequestDelete }: { api: ApiClient; captureService: CaptureService; navigationService: KlaviyoNavigationService; automaticCaptureService: AutoCaptureService; discoverBusinessReviewSource(input: BusinessReviewDiscoveryRequest): Promise<BusinessReviewDiscoveryResult>; subscriberGrowthSource: SubscriberGrowthSourceHooks; watchToolbarClick: (callback: () => void) => () => void; report: ReportDraft; autoStart?: boolean; onAutoStarted?(): void; onReport(report: ReportDraft): void; onStartNew(): void; onRequestDelete(report: ReportDraft): void }) {
+function ReportDetail({ api, captureService, navigationService, automaticCaptureService, discoverBusinessReviewSource, subscriberGrowthSource, watchToolbarClick, report, autoStart = false, onAutoStarted, onReport, onStartNew, onBackToClient = () => undefined, onAutomaticRunActive = () => undefined, onRequestDelete }: { onBackToClient?(): void; onAutomaticRunActive?(active: boolean): void; api: ApiClient; captureService: CaptureService; navigationService: KlaviyoNavigationService; automaticCaptureService: AutoCaptureService; discoverBusinessReviewSource(input: BusinessReviewDiscoveryRequest): Promise<BusinessReviewDiscoveryResult>; subscriberGrowthSource: SubscriberGrowthSourceHooks; watchToolbarClick: (callback: () => void) => () => void; report: ReportDraft; autoStart?: boolean; onAutoStarted?(): void; onReport(report: ReportDraft): void; onStartNew(): void; onRequestDelete(report: ReportDraft): void }) {
   const [validation, setValidation] = useState<ReportValidationState>(report.validation);
   const [history, setHistory] = useState<Awaited<ReturnType<ApiClient["getReportHistory"]>>>([]);
   const [busy, setBusy] = useState(false);
@@ -732,18 +742,21 @@ function ReportDetail({ api, captureService, navigationService, automaticCapture
     catch { setCampaignsSourceInspection({ ok: false, code: "SCRIPT_INJECTION_FAILED", message: "Campaigns inspection could not run." }); }
   }
 
-  if (localAutomaticAcceptanceActive) return <LocalAutomaticAcceptanceRun api={api} report={report} targets={automaticRunTargets ?? targets} plan={localAutomaticRunMode === "resume" ? resumePlan ?? resumeQueue : automaticItems} mode={localAutomaticRunMode} allSections={automaticItems} service={automaticCaptureService} diagnostics={localImportedReviewEnabled() && typeof api.startLocalAutomaticCaptureRun === "function"} closeOnSuccess onPersisted={(updated) => { onReport(updated); setValidation(updated.validation); }} onClose={(updated) => { if (updated) onReport(updated); setLocalAutomaticAcceptanceActive(false); setAutomaticRunTargets(null); setResumePlan(null); }} />;
+  // The parent label of every report sub-screen ("← November 2026").
+  const monthLabel = formatReportMonth(report.reportMonth);
+  if (localAutomaticAcceptanceActive) return <LocalAutomaticAcceptanceRun api={api} report={report} targets={automaticRunTargets ?? targets} plan={localAutomaticRunMode === "resume" ? resumePlan ?? resumeQueue : automaticItems} mode={localAutomaticRunMode} allSections={automaticItems} service={automaticCaptureService} diagnostics={localImportedReviewEnabled() && typeof api.startLocalAutomaticCaptureRun === "function"} closeOnSuccess backLabel={monthLabel} onRunningChange={onAutomaticRunActive} onPersisted={(updated) => { onReport(updated); setValidation(updated.validation); }} onClose={(updated) => { if (updated) onReport(updated); setLocalAutomaticAcceptanceActive(false); setAutomaticRunTargets(null); setResumePlan(null); }} />;
 
   if (importedReviewItem?.screenshotType) {
     const imported = report.screenshots.find((item) => item.type === importedReviewItem.screenshotType);
     if (imported && imported.captureOrigin === "live_acceptance_import" && !imported.approved) return <ImportedCaptureReview
       api={api} report={report} screenshot={imported} label={importedReviewItem.label}
       onApproved={(updated) => { onReport(updated); setValidation(updated.validation); setImportedReviewItem(null); }}
-      onBack={() => setImportedReviewItem(null)} />;
+      backLabel={monthLabel} onBack={() => setImportedReviewItem(null)} />;
   }
 
   if (captureItem?.screenshotType) return <CaptureWorkflow
     key={`${report.id}:${captureItem.screenshotType}`}
+    backLabel={monthLabel}
     api={api} captureService={captureService} navigationService={navigationService} automaticCaptureService={automaticCaptureService} report={report} clientTargets={automaticRunnerStarted ? automaticRunTargets ?? targets : targets} screenshotType={captureItem.screenshotType} label={captureItem.label}
     klaviyoAccountUrl={klaviyoAccountUrl} onKlaviyoAccountUrlChange={setKlaviyoAccountUrl}
     onUploadStatus={setCaptureUploadStatus}
@@ -763,12 +776,12 @@ function ReportDetail({ api, captureService, navigationService, automaticCapture
     onVersionConflict={() => { writeSessionValue(pendingCaptureStorageKey(report.id), null); setCaptureItem(null); setRunnerStarted(false); setAutomaticRunnerStarted(false); setAutomaticRunQueue([]); setAutomaticRunIndex(0); setConflict(true); }} onCancel={() => { writeSessionValue(pendingCaptureStorageKey(report.id), null); setCaptureItem(null); setRunnerStarted(false); setAutomaticRunnerStarted(false); setAutomaticRunQueue([]); setAutomaticRunIndex(0); }}
   />;
 
-  if (approveAllOpen) return <ApproveAllReview api={api} report={report} items={automaticItems} blockers={approveBlockers} onConfirm={() => void finalizeReport()} onBack={() => setApproveAllOpen(false)} />;
+  if (approveAllOpen) return <ApproveAllReview backLabel={monthLabel} api={api} report={report} items={automaticItems} blockers={approveBlockers} onConfirm={() => void finalizeReport()} onBack={() => setApproveAllOpen(false)} />;
 
-  if (reviewOpen) return <CaptureReview api={api} report={report} items={runner.required} completed={report.status === "ready_for_review"} busy={busy} completionError={actionError} onComplete={() => void completeCaptureReview()} onBack={() => setReviewOpen(false)} onRetake={(item) => { setReviewOpen(false); selectManualCapture(item); }} />;
+  if (reviewOpen) return <CaptureReview backLabel={monthLabel} api={api} report={report} items={runner.required} completed={report.status === "ready_for_review"} busy={busy} completionError={actionError} onComplete={() => void completeCaptureReview()} onBack={() => setReviewOpen(false)} onRetake={(item) => { setReviewOpen(false); selectManualCapture(item); }} />;
 
   return <main>
-    <section className="card report-hero"><p className="kicker">Monthly report</p><h1>{report.client.name}</h1><p className="report-month">{formatReportMonth(report.reportMonth)}</p>
+    <section className="card report-hero"><BackNavigation label={report.client.name} onBack={onBackToClient} /><p className="kicker">Monthly report</p><h1>{report.client.name}</h1><p className="report-month">{formatReportMonth(report.reportMonth)}</p>
       <div className="period-preview"><span>Client<strong>{report.client.name}</strong></span><span>Report Month<strong>{formatReportMonth(report.reportMonth)}</strong></span><span>Reporting Period<strong>{formatCalendarRange(report.period.startDate, report.period.endDate)}</strong></span><span>Previous Comparison<strong>{formatCalendarRange(report.period.previousStartDate, report.period.previousEndDate)}</strong></span></div>
       {clientSetupMissing && <div role="alert" className="notice error-notice" aria-label="Client setup incomplete"><strong>Client setup incomplete</strong><p>Missing:</p><ul>{clientSetupMissing.map((item) => <li key={item}>{item}</li>)}</ul><p className="support-copy">Automatic capture and final generation stay disabled until the client is READY.</p></div>}
       <p className="progress-copy">{automaticItems.length > 0 && !runner.isComplete ? `Automatic capture: ${automaticItems.filter(({ state }) => state === "approved" || state === "unapproved").length} / ${expectedAutomaticCount} sections captured` : `Final report readiness: ${runner.completed} / ${runner.required.length} required screenshots approved`}</p>
@@ -804,7 +817,7 @@ function ReportDetail({ api, captureService, navigationService, automaticCapture
     {actionError && <p role="alert" className="notice error-notice">{actionError}</p>}
     {preflightBlocker && <section role="alert" aria-label={preflightBlocker.title} className={`notice ${preflightBlocker.kind === "KLAVIYO_TAB_ACCESS_REQUIRED" ? "" : "error-notice"}`}><strong>{preflightBlocker.title}</strong><p>{preflightBlocker.message}</p>{preflightBlocker.resumesOnToolbarClick && <p className="support-copy">Capture continues automatically after that click.</p>}{preflightBlocker.code && <small>{preflightBlocker.code}</small>}</section>}
     <section className="card advanced"><button className="text-button" aria-expanded={advancedOpen} onClick={toggleAdvanced}>{advancedOpen ? "Hide Advanced / Debug" : "Show Advanced / Debug"}</button>
-      {advancedOpen && <div className="advanced-content"><p className="support-copy">Technical report state and validation details. These controls are not part of the capture workflow.</p>
+      {advancedOpen && <div className="advanced-content"><BackNavigation label={monthLabel} onBack={toggleAdvanced} /><p className="support-copy">Technical report state and validation details. These controls are not part of the capture workflow.</p>
         {import.meta.env.DEV && <section aria-label="Development capture persistence"><h2>Development capture persistence</h2><div className="metadata"><span>API<strong>{safeApiDisplayUrl(extensionApiBaseUrl)}</strong></span><span>Report ID<strong>{report.id}</strong></span><span>Client ID<strong>{report.client.id}</strong></span><span>Month<strong>{toMonthValue(report.reportMonth)}</strong></span><span>Last capture upload<strong>{captureUploadStatus?.stage ?? "not attempted"}</strong></span><span>Last backend response<strong>{captureUploadStatus?.httpStatus === null || captureUploadStatus?.httpStatus === undefined ? "no HTTP response" : `HTTP ${captureUploadStatus.httpStatus}`}{captureUploadStatus?.operation ? ` · ${captureUploadStatus.operation}` : ""}</strong></span><span>Typed error<strong>{captureUploadStatus?.errorCode ?? "none"}</strong></span></div></section>}
         <div className="metadata"><span>Status<strong>{humanize(report.status)}</strong></span><span>Version<strong>{report.version}</strong></span><span>Updated<strong>{new Date(report.updatedAt).toLocaleString()}</strong></span></div>
         <section aria-label="Extension session storage"><h2>Extension session storage</h2><p className="support-copy">Sizes only; values are never shown. Session storage holds small transient state (10 MB limit).</p><button onClick={() => void getSessionStorageUsage().then((usage) => setSessionStorageUsage(usage ?? "unavailable"))}>Inspect session storage</button>
@@ -831,7 +844,7 @@ function ReportDeleteDialog({ report, confirmation, busy, error, onConfirmation,
   return <section role="dialog" aria-modal="true" aria-labelledby="delete-report-title" className="card delete-dialog"><h2 id="delete-report-title">Delete report?</h2><p><strong>{report.client.name}</strong><br />{formatReportMonth(report.reportMonth)}</p><p className="support-copy">This permanently deletes this monthly report and its stored screenshot assets.</p><label>Type DELETE to confirm<input aria-label="Type DELETE to confirm" value={confirmation} onChange={(event) => onConfirmation(event.target.value)} autoComplete="off" /></label>{error && <p role="alert" className="notice error-notice">{error}</p>}<div className="actions"><button disabled={busy} onClick={onCancel}>Cancel</button><button className="danger" disabled={busy || confirmation !== "DELETE"} onClick={onDelete}>{busy ? "Deleting…" : "Delete Report"}</button></div></section>;
 }
 
-function CaptureReview({ api, report, items, completed, busy, completionError, onComplete, onBack, onRetake }: { api: ApiClient; report: ReportDraft; items: ChecklistItem[]; completed: boolean; busy: boolean; completionError: string | null; onComplete(): void; onBack(): void; onRetake(item: ChecklistItem): void }) {
+function CaptureReview({ backLabel, api, report, items, completed, busy, completionError, onComplete, onBack, onRetake }: { backLabel: string; api: ApiClient; report: ReportDraft; items: ChecklistItem[]; completed: boolean; busy: boolean; completionError: string | null; onComplete(): void; onBack(): void; onRetake(item: ChecklistItem): void }) {
   const [images, setImages] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
@@ -843,7 +856,7 @@ function CaptureReview({ api, report, items, completed, busy, completionError, o
     })).catch(() => { if (active) setError("One or more stored screenshots could not be loaded."); });
     return () => { active = false; urls.forEach((url) => URL.revokeObjectURL(url)); };
   }, [api, items, report.id]);
-  return <main><section className="card report-hero"><p className="kicker">Capture review</p><h1>All required screenshots captured ✓</h1><p className="support-copy">Review each stored image before completing capture review and generating the client report.</p></section>
+  return <main><section className="card report-hero"><BackNavigation label={backLabel} onBack={onBack} disabled={busy} /><p className="kicker">Capture review</p><h1>All required screenshots captured ✓</h1><p className="support-copy">Review each stored image before completing capture review and generating the client report.</p></section>
     {error && <p role="alert" className="notice error-notice">{error}</p>}
     {completionError && <p role="alert" className="notice error-notice">{completionError}</p>}
     <section className="card review-grid">{items.map((item) => <article key={item.section}><h2>{item.label}</h2>{images[item.section] ? <img src={images[item.section]} alt={`Stored ${item.label} screenshot`} /> : <p className="support-copy">Loading screenshot…</p>}<button onClick={() => onRetake(item)}>Retake</button></article>)}</section>
@@ -851,8 +864,8 @@ function CaptureReview({ api, report, items, completed, busy, completionError, o
   </main>;
 }
 
-function ImportedCaptureReview({ api, report, screenshot, label, onApproved, onBack }: {
-  api: ApiClient; report: ReportDraft; screenshot: ReportDraft["screenshots"][number]; label: string;
+function ImportedCaptureReview({ backLabel, api, report, screenshot, label, onApproved, onBack }: {
+  backLabel: string; api: ApiClient; report: ReportDraft; screenshot: ReportDraft["screenshots"][number]; label: string;
   onApproved(report: ReportDraft): void; onBack(): void;
 }) {
   const [imageUrl, setImageUrl] = useState<string | null>(null);
@@ -872,7 +885,7 @@ function ImportedCaptureReview({ api, report, screenshot, label, onApproved, onB
     catch (caught) { setError(caught instanceof ApiError ? caught.message : "The saved screenshot was not approved by the backend."); }
     finally { setBusy(false); }
   }
-  return <main><section className="card report-hero"><p className="kicker">Development evidence review</p><h1>Review saved {label}</h1><p className="support-copy">This live-acceptance import is not approved yet. Inspect the image below; approval is recorded only when you choose Approve this saved evidence.</p></section>
+  return <main><section className="card report-hero"><BackNavigation label={backLabel} onBack={onBack} disabled={busy} /><p className="kicker">Development evidence review</p><h1>Review saved {label}</h1><p className="support-copy">This live-acceptance import is not approved yet. Inspect the image below; approval is recorded only when you choose Approve this saved evidence.</p></section>
     {error && <p role="alert" className="notice error-notice">{error}</p>}
     <section className="card"><div className="metadata"><span>Client<strong>{report.client.name}</strong></span><span>Report month<strong>{toMonthValue(report.reportMonth)}</strong></span><span>Capture origin<strong>live_acceptance_import</strong></span><span>SHA-256<strong>{screenshot.sha256 ?? "missing"}</strong></span><span>Source<strong>{safeSourceDisplay(screenshot.sourceUrl)}</strong></span><span>Captured<strong>{new Date(screenshot.capturedAt).toLocaleString()}</strong></span></div>
       {imageUrl ? <img className="imported-review-image" src={imageUrl} alt={`Pending imported ${label} evidence`} /> : !error && <p className="support-copy">Loading the stored image and verifying its source metadata…</p>}
@@ -1007,8 +1020,8 @@ function FinalClientReport({ report, cover, approved, required, complete, automa
  * review route, which re-verifies client, month, source proof, stored bytes and SHA-256 before serving it; approval is
  * offered only once all of them loaded. Nothing is approved until the user confirms.
  */
-function ApproveAllReview({ api, report, items, blockers, onConfirm, onBack }: {
-  api: ApiClient; report: ReportDraft; items: ChecklistItem[]; blockers: string[]; onConfirm(): void; onBack(): void;
+function ApproveAllReview({ backLabel, api, report, items, blockers, onConfirm, onBack }: {
+  backLabel: string; api: ApiClient; report: ReportDraft; items: ChecklistItem[]; blockers: string[]; onConfirm(): void; onBack(): void;
 }) {
   const [images, setImages] = useState<Record<string, string>>({});
   const [failures, setFailures] = useState<Record<string, string>>({});
@@ -1029,7 +1042,7 @@ function ApproveAllReview({ api, report, items, blockers, onConfirm, onBack }: {
   }, [api, report.id, captureKey]);
   const loaded = items.filter((item) => images[item.section]).length;
   const ready = loaded === items.length && Object.keys(failures).length === 0 && blockers.length === 0;
-  return <main><section className="card report-hero"><p className="kicker">Capture review</p><h1>Review & approve {items.length} captures</h1>
+  return <main><section className="card report-hero"><BackNavigation label={backLabel} onBack={onBack} /><p className="kicker">Capture review</p><h1>Review & approve {items.length} captures</h1>
       <p className="support-copy">{report.client.name} · {formatReportMonth(report.reportMonth)} · {formatCalendarRange(report.period.startDate, report.period.endDate)} compared to {formatCalendarRange(report.period.previousStartDate, report.period.previousEndDate)}</p>
       <p className="support-copy">Check every screenshot below. Approving all {items.length} then creates the final PDF, the Google Drive PDF and the editable Google Doc automatically.</p></section>
     {blockers.length > 0 && <p role="alert" className="notice error-notice">Approval unavailable: {blockers.join(" ")}</p>}
