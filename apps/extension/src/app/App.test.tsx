@@ -2011,6 +2011,128 @@ describe("client onboarding (phase 1) before monthly reports (phase 2)", () => {
     expect(vi.mocked(api.saveClientReportTargets).mock.calls.length).toBe(saves);
   });
 
+  describe("Clients search (local filtering only; the list, statuses and navigation are unchanged)", () => {
+    const ready = (clientId: string, name: string, metric: string, accountLabel = name) => targets(clientId, { profile: { name, timezone: "America/New_York", currency: "USD", conversionMetric: { label: "Placed Order", providerMetricId: metric }, sections: null }, businessReview: { dashboardUrl: `https://www.klaviyo.com/analytics/dashboards/01${metric}`, displayName: "Business Review", accountLabel }, sourceUrls: READY_SOURCES });
+    const incomplete = (clientId: string, name: string) => targets(clientId, { profile: { name, timezone: null } });
+    const CLIENTS = () => [incomplete("adept-engraving-llc", "Adept Engraving LLC"), ready("arozen", "Arozen", "AROmet"), incomplete("bling-d-up", "Bling'd Up"), incomplete("bud-naked", "Bud Naked"), ready("chrome-horse-llc", "Chrome Horse, LLC", "CHRmet", "CH Chrome Horse Leather")];
+    const ALL = ["Adept Engraving LLC", "Arozen", "Bling'd Up", "Bud Naked", "Chrome Horse, LLC"];
+    function start() {
+      const state = backend(CLIENTS());
+      const user = userEvent.setup(); renderOnboarding(state.api);
+      return { ...state, user };
+    }
+    const search = () => screen.getByRole("searchbox", { name: "Search clients" });
+    const listed = () => within(screen.getByRole("region", { name: "Clients" })).queryAllByRole("listitem").map((item) => item.querySelector("strong")!.textContent);
+
+    it("shows the search field under the Clients heading and above the first client", async () => {
+      start();
+      await screen.findByRole("button", { name: "Arozen READY" });
+      const field = search();
+      expect(field).toHaveAttribute("placeholder", "Search clients...");
+      const heading = screen.getByRole("heading", { name: "Clients" });
+      const firstClient = screen.getByRole("button", { name: /^Adept Engraving LLC / });
+      expect(heading.compareDocumentPosition(field) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(field.compareDocumentPosition(firstClient) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    });
+
+    it("1–5, 8, 9. filters live while typing (no button, no Enter), clears with ×, and shows No clients found.", async () => {
+      const { user } = start();
+      await screen.findByRole("button", { name: "Arozen READY" });
+      expect(listed()).toEqual(ALL);
+      expect(screen.queryByRole("button", { name: "Clear search" })).toBeNull();
+      await user.type(search(), "a");
+      // Chrome Horse, LLC matches through its verified Klaviyo account name ("CH Chrome Horse Leather").
+      expect(listed()).toEqual(["Adept Engraving LLC", "Arozen", "Bud Naked", "Chrome Horse, LLC"]);
+      await user.type(search(), "ro");
+      expect(listed()).toEqual(["Arozen"]);
+      await user.clear(search()); await user.type(search(), "ARo");
+      expect(listed()).toEqual(["Arozen"]);
+      await user.clear(search()); await user.type(search(), "   arozen   ");
+      expect(listed()).toEqual(["Arozen"]);
+      await user.clear(search()); await user.type(search(), "Arozen");
+      expect(listed()).toEqual(["Arozen"]);
+      await user.clear(search()); await user.type(search(), "engraving");
+      expect(listed()).toEqual(["Adept Engraving LLC"]);
+      await user.clear(search()); await user.type(search(), "nobody here");
+      expect(listed()).toEqual([]);
+      expect(screen.getByText("No clients found.")).toBeInTheDocument();
+      expect(screen.queryByRole("alert")).toBeNull();
+      await user.click(screen.getByRole("button", { name: "Clear search" }));
+      expect(search()).toHaveValue("");
+      expect(listed()).toEqual(ALL);
+      expect(search()).toHaveFocus();
+    });
+
+    it("6 + 7. punctuation names, and the verified Klaviyo account name when it differs", async () => {
+      const { user } = start();
+      await screen.findByRole("button", { name: "Arozen READY" });
+      await user.type(search(), "bling");
+      expect(listed()).toEqual(["Bling'd Up"]);
+      await user.clear(search()); await user.type(search(), "chrome");
+      expect(listed()).toEqual(["Chrome Horse, LLC"]);
+      await user.clear(search()); await user.type(search(), "chrome horse llc");
+      expect(listed()).toEqual(["Chrome Horse, LLC"]);
+      await user.clear(search()); await user.type(search(), "leather");
+      expect(listed()).toEqual(["Chrome Horse, LLC"]);
+      expect(screen.queryByText("CH Chrome Horse Leather")).toBeNull();
+      await user.clear(search()); await user.type(search(), "chrome-horse");
+      expect(listed()).toEqual(["Chrome Horse, LLC"]);
+      await user.clear(search()); await user.type(search(), "arozen-");
+      expect(listed()).toEqual(["Arozen"]);
+    });
+
+    it("11 + 12. statuses are shown exactly as before, and searching never calls the API or changes data", async () => {
+      const { api, user, store } = start();
+      await screen.findByRole("button", { name: "Arozen READY" });
+      const before = structuredClone([...store.values()]);
+      const reads = vi.mocked(api.listClientSetups).mock.calls.length;
+      await user.type(search(), "a");
+      expect(screen.getByRole("button", { name: "Arozen READY" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Adept Engraving LLC SETUP INCOMPLETE" })).toBeInTheDocument();
+      expect(within(screen.getByRole("button", { name: "Arozen READY" })).getByText("READY")).toHaveClass("setup-status", "ready");
+      expect(vi.mocked(api.listClientSetups).mock.calls.length).toBe(reads);
+      for (const mutation of [api.saveClientReportTargets, api.createClient, api.deleteClient, api.createReportDraft, api.deleteClientReport]) expect(mutation).not.toHaveBeenCalled();
+      expect([...store.values()]).toEqual(before);
+    });
+
+    it("10. a filtered client opens exactly like from the full list; Back returns to the same search", async () => {
+      const { api, user } = start();
+      await screen.findByRole("button", { name: "Arozen READY" });
+      await user.type(search(), "aro");
+      await user.click(screen.getByRole("button", { name: "Arozen READY" }));
+      const detail = await screen.findByRole("main", { name: "Client Detail" });
+      expect(within(detail).getByRole("heading", { name: "Arozen" })).toBeInTheDocument();
+      expect(api.getClientSetup).toHaveBeenCalledWith("arozen");
+      await user.click(screen.getByRole("button", { name: "← Clients" }));
+      await screen.findByRole("heading", { name: "Clients" });
+      expect(search()).toHaveValue("aro");
+      expect(listed()).toEqual(["Arozen"]);
+    });
+
+    it("keyboard: focus search, type, Tab past × to the first result, Enter opens it; Escape clears", async () => {
+      const { user } = start();
+      await screen.findByRole("button", { name: "Arozen READY" });
+      search().focus();
+      await user.keyboard("bud");
+      await user.keyboard("{Escape}");
+      expect(search()).toHaveValue("");
+      expect(listed()).toEqual(ALL);
+      await user.keyboard("bud");
+      await user.tab();
+      expect(screen.getByRole("button", { name: "Clear search" })).toHaveFocus();
+      await user.tab();
+      expect(screen.getByRole("button", { name: "Bud Naked SETUP INCOMPLETE" })).toHaveFocus();
+      await user.keyboard("{Enter}");
+      expect(within(await screen.findByRole("main", { name: "Client Detail" })).getByRole("heading", { name: "Bud Naked" })).toBeInTheDocument();
+    });
+
+    it("no search field when there are no clients yet", async () => {
+      renderOnboarding(backend([]).api);
+      expect(await screen.findByText(/No clients yet/)).toBeInTheDocument();
+      expect(screen.queryByRole("searchbox")).toBeNull();
+    });
+  });
+
   describe("Back navigation: one hierarchy, Clients → Client → Setup / Create Report / Report → report screens", () => {
     const october = (): ReportDraft => ({ ...report, id: "d1111111-1111-4111-8111-111111111111", client: clientReportSnapshot(readySteven()), reportMonth: { year: 2026, month: 10 }, period: { startDate: "2026-10-01", endDate: "2026-10-31", previousStartDate: "2026-09-01", previousEndDate: "2026-09-30" }, status: "captures_incomplete" });
     function start(drafts: ReportDraft[] = []) {

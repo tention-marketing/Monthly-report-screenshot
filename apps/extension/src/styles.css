@@ -126,6 +126,13 @@ details p { margin: 7px 0; }
 .client-list { display: grid; gap: 8px; margin: 0 0 14px; padding: 0; list-style: none; }
 .client-row { display: flex; width: 100%; justify-content: space-between; gap: 10px; align-items: center; padding: 12px; border: 1px solid #deddd7; border-radius: 10px; color: inherit; background: #fff; text-align: left; }
 .client-row:hover { border-color: #9ba6a0; background: #f8faf8; }
+.client-search { position: relative; margin: 0 0 12px; }
+.client-search input { padding-left: 32px; padding-right: 38px; }
+.client-search input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
+.client-search-icon { position: absolute; top: 50%; left: 11px; color: #68706c; transform: translateY(-50%); pointer-events: none; }
+.client-search-clear { position: absolute; top: 50%; right: 6px; width: 30px; height: 30px; padding: 0; border: 0; border-radius: 8px; color: #68706c; background: transparent; font-size: 18px; line-height: 1; transform: translateY(-50%); }
+.client-search-clear:hover { color: #172026; background: #f1f2ef; }
+.client-search-empty { margin: 0 0 14px; }
 .setup-status { padding: 4px 8px; border-radius: 999px; font-size: 10px; font-weight: 800; letter-spacing: .06em; white-space: nowrap; }
 .setup-status.ready { color: #17633f; background: #e5f4ea; }
 .setup-status.incomplete { color: #835b0c; background: #fff0c7; }

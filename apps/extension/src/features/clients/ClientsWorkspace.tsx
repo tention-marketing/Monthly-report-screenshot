@@ -12,6 +12,7 @@ import { formatCalendarRange, formatReportMonth, getCompletedMonthOptions, norma
 import { klaviyoAccountEvidence, type AccountIdentity } from "./account-evidence.js";
 import { ClientTargetEditor, cleanTargetInput, supportedCurrencies, supportedTimeZones, targetInput } from "./client-targets.js";
 import { BackNavigation } from "../navigation/BackNavigation.js";
+import { filterClients } from "./client-search.js";
 
 /**
  * Client onboarding (phase 1) is separate from monthly reports (phase 2): a client is added once, its Klaviyo account
@@ -73,6 +74,10 @@ export function ClientsWorkspace({ api, connected, now, discovery, initialClient
   const [deletedClientIds, setDeletedClientIds] = useState<readonly string[]>([]);
   const setups = loadedSetups && loadedSetups.filter(({ clientId }) => !deletedClientIds.includes(clientId));
   const [clientNotice, setClientNotice] = useState<string | null>(null);
+  // Client search: local filtering of the list already loaded. Kept while a client is opened and closed again.
+  const [clientQuery, setClientQuery] = useState("");
+  const searchInput = useRef<HTMLInputElement>(null);
+  const visibleSetups = useMemo(() => setups && filterClients(setups, clientQuery), [setups, clientQuery]);
   const reload = useCallback(async () => {
     if (!connected) return;
     try { setSetups(await api.listClientSetups()); setLoadError(null); }
@@ -102,8 +107,15 @@ export function ClientsWorkspace({ api, connected, now, discovery, initialClient
     {clientNotice && <p role="status" className="notice success-notice">{clientNotice}</p>}
     {setups === null ? <p className="support-copy">{connected ? "Loading clients…" : "Connect to the reporting API to load clients."}</p>
       : setups.length === 0 ? <p className="empty">No clients yet. Add a client to set it up once; monthly reports reuse that setup.</p>
-        : <ul className="client-list">{setups.map((setup) => <li key={setup.clientId}><button className="client-row" onClick={() => setView({ kind: "detail", clientId: setup.clientId })} aria-label={`${setup.name} ${STATUS_LABEL[setup.status]}`}>
-          <strong>{setup.name}</strong><span className={`setup-status ${setup.status.toLowerCase()}`}>{STATUS_LABEL[setup.status]}</span></button></li>)}</ul>}
+        : <><div className="client-search" role="search">
+          <svg className="client-search-icon" aria-hidden="true" viewBox="0 0 16 16" width="14" height="14"><circle cx="7" cy="7" r="5" fill="none" stroke="currentColor" strokeWidth="1.6" /><path d="M11 11l3.5 3.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
+          <input ref={searchInput} type="search" aria-label="Search clients" placeholder="Search clients..." value={clientQuery} autoComplete="off" spellCheck={false}
+            onChange={(event) => setClientQuery(event.target.value)} onKeyDown={(event) => { if (event.key === "Escape" && clientQuery) { event.preventDefault(); setClientQuery(""); } }} />
+          {clientQuery && <button type="button" className="client-search-clear" aria-label="Clear search" onClick={() => { setClientQuery(""); searchInput.current?.focus(); }}>×</button>}
+        </div>
+        {visibleSetups!.length === 0 ? <p className="empty client-search-empty" role="status">No clients found.</p>
+          : <ul className="client-list">{visibleSetups!.map((setup) => <li key={setup.clientId}><button className="client-row" onClick={() => setView({ kind: "detail", clientId: setup.clientId })} aria-label={`${setup.name} ${STATUS_LABEL[setup.status]}`}>
+          <strong>{setup.name}</strong><span className={`setup-status ${setup.status.toLowerCase()}`}>{STATUS_LABEL[setup.status]}</span></button></li>)}</ul>}</>}
     <button className="primary" disabled={!connected} onClick={() => setView({ kind: "add" })}>+ Add New Client</button>
   </section>;
 }
