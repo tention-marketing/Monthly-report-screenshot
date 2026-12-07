@@ -48,8 +48,33 @@ export function campaignChannel(labels: ReadonlyArray<string | null | undefined>
   return channels.size === 1 ? [...channels][0]! : null;
 }
 
+export type CampaignStatusClass = "SENT" | "PARTIALLY_SENT" | "DRAFT" | "SCHEDULED" | "CANCELLED" | "SENDING" | "PAUSED" | "OTHER" | "UNKNOWN";
+/**
+ * Klaviyo's campaign Status cell, classified by meaning rather than exact text. Email campaigns read "Sent"; SMS
+ * campaigns read "N of M sent" (live, 2026-12-07: "1 of 1 sent"), which is fully SENT only when N equals M.
+ * "1 of 2 sent" / "0 of 1 sent" are PARTIALLY_SENT; Draft, Scheduled, Cancelled, Sending, Paused and any text not
+ * recognised are never SENT. Case, whitespace and a repeated screen-reader label are tolerated; "includes sent" is not.
+ */
+export function classifyCampaignStatus(raw: string | null | undefined): CampaignStatusClass {
+  const statusText = (raw ?? "").normalize("NFKC").replace(/\s+/g, " ").trim().toLocaleLowerCase();
+  // Screen-reader text can repeat the visible label inside the same cell ("Sent Sent", "1 of 1 sent 1 of 1 sent").
+  const repeated = statusText.match(/^(.+?) ?\1$/);
+  const value = repeated ? repeated[1]!.trim() : statusText;
+  if (!value) return "UNKNOWN";
+  if (value === "sent") return "SENT";
+  // SMS (and other multi-message) campaigns read "N of M sent": fully sent only when every message was sent.
+  const counted = value.match(/^(\d+) of (\d+) sent$/);
+  if (counted) { const done = Number(counted[1]); const total = Number(counted[2]); return total > 0 && done === total ? "SENT" : done < total ? "PARTIALLY_SENT" : "UNKNOWN"; }
+  if (value === "draft") return "DRAFT";
+  if (value === "scheduled") return "SCHEDULED";
+  if (/^cancell?ed$/.test(value)) return "CANCELLED";
+  if (/^(?:sending|preparing to send|adding recipients|smart sending)$/.test(value)) return "SENDING";
+  if (value === "paused") return "PAUSED";
+  return "OTHER";
+}
+
 export function rankEligibleCampaigns(rows: readonly CampaignRow[], desiredCount = TOP_CAMPAIGN_ROW_COUNT): CampaignRow[] {
-  return rows.filter((row) => row.status.toLocaleLowerCase() === "sent" && row.placedOrderValue !== null)
+  return rows.filter((row) => classifyCampaignStatus(row.status) === "SENT" && row.placedOrderValue !== null)
     .sort((a, b) => b.placedOrderValue! - a.placedOrderValue! || compareDescDate(a.sendDate, b.sendDate) || a.domOrder - b.domOrder)
     .slice(0, Math.max(1, desiredCount));
 }
@@ -136,8 +161,25 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
           .flatMap((label) => [...(/\b(?:sms|mms)|\btext[\s_-]?message/i.test(label) ? ["SMS" as const] : []), ...(/\be-?mail|\benvelope/i.test(label) ? ["Email" as const] : [])]));
         return channels.size === 1 ? [...channels][0]! : null;
       }
+      function classifyCampaignStatus(raw: string | null | undefined): CampaignStatusClass {
+        const statusText = (raw ?? "").normalize("NFKC").replace(/\s+/g, " ").trim().toLocaleLowerCase();
+        // Screen-reader text can repeat the visible label inside the same cell ("Sent Sent", "1 of 1 sent 1 of 1 sent").
+        const repeated = statusText.match(/^(.+?) ?\1$/);
+        const value = repeated ? repeated[1]!.trim() : statusText;
+        if (!value) return "UNKNOWN";
+        if (value === "sent") return "SENT";
+        // SMS (and other multi-message) campaigns read "N of M sent": fully sent only when every message was sent.
+        const counted = value.match(/^(\d+) of (\d+) sent$/);
+        if (counted) { const done = Number(counted[1]); const total = Number(counted[2]); return total > 0 && done === total ? "SENT" : done < total ? "PARTIALLY_SENT" : "UNKNOWN"; }
+        if (value === "draft") return "DRAFT";
+        if (value === "scheduled") return "SCHEDULED";
+        if (/^cancell?ed$/.test(value)) return "CANCELLED";
+        if (/^(?:sending|preparing to send|adding recipients|smart sending)$/.test(value)) return "SENDING";
+        if (value === "paused") return "PAUSED";
+        return "OTHER";
+      }
       function rankEligibleCampaigns(rows: readonly CampaignRow[], desiredCount: number): CampaignRow[] {
-        return rows.filter((row) => row.status.toLocaleLowerCase() === "sent" && row.placedOrderValue !== null)
+        return rows.filter((row) => classifyCampaignStatus(row.status) === "SENT" && row.placedOrderValue !== null)
           .sort((a, b) => b.placedOrderValue! - a.placedOrderValue! || compareDescDate(a.sendDate, b.sendDate) || a.domOrder - b.domOrder)
           .slice(0, Math.max(1, desiredCount));
       }
@@ -469,7 +511,29 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
       const STATUS_NAMES = /^(?:sent|draft|scheduled|cancell?ed|sending|paused|adding recipients|smart sending|preparing to send)$/i;
       const outsideTable = (node: Element) => !node.closest("table,thead,tbody,[role=grid],[role=table],[role=row],[role=columnheader],[role=gridcell],[role=cell]");
       const statuses = () => { const table = resolveTable(); return table ? dataRows(table.table).map((row) => cellsOf(row)[table.indexes.status] ?? "") : []; };
-      const onlySent = () => { const values = statuses(); return values.length > 0 && values.every((value) => /^sent$/i.test(value)); };
+      // Rows are Sent-only when every Status cell classifies as SENT ("Sent" for Email, "N of N sent" for SMS).
+      const isSentStatus = (value: string) => classifyCampaignStatus(value) === "SENT";
+      const onlySent = () => { const values = statuses(); return values.length > 0 && values.every(isSentStatus); };
+      /** Each distinct (channel, raw status) seen once, and every row whose status is not SENT — for Copy Diagnostics. */
+      const rowStatusEvidence = () => {
+        const table = resolveTable();
+        const representative: Array<{ campaignType: string | null; rawStatus: string; normalizedStatus: CampaignStatusClass }> = [];
+        const rejectedRows: Array<{ campaign: string; campaignType: string | null; rawStatus: string; normalizedStatus: CampaignStatusClass }> = [];
+        if (!table) return { representative, rejectedRows };
+        const seen = new Set<string>();
+        for (const row of dataRows(table.table)) {
+          const cells = Array.from(row.querySelectorAll("td,[role=gridcell],[role=cell]")).filter(visible);
+          const typeCell = cells[table.indexes.type];
+          const channel = typeCell ? campaignChannel([text(typeCell), ...Array.from(typeCell.querySelectorAll("[aria-label],[title],svg title,img[alt]")).flatMap((node) => node.tagName.toLowerCase() === "title" ? [node.textContent] : [node.getAttribute("aria-label"), node.getAttribute("title"), node.getAttribute("alt")])]) : null;
+          const campaignType = channel ? channel.toLocaleLowerCase() : null;
+          const rawStatus = (cells[table.indexes.status] ? text(cells[table.indexes.status]!) : "").slice(0, 40);
+          const normalizedStatus = classifyCampaignStatus(rawStatus);
+          const signature = `${campaignType}|${rawStatus}`;
+          if (!seen.has(signature) && representative.length < 8) { seen.add(signature); representative.push({ campaignType, rawStatus, normalizedStatus }); }
+          if (normalizedStatus !== "SENT" && rejectedRows.length < 10) rejectedRows.push({ campaign: (cells[table.indexes.name] ? text(cells[table.indexes.name]!) : "").split(" ").slice(0, 8).join(" ").slice(0, 60), campaignType, rawStatus, normalizedStatus });
+        }
+        return { representative, rejectedRows };
+      };
       const clickable = (node: Element) => (node.closest("button,[role=button],[role=combobox],[aria-haspopup],a,[tabindex]") ?? node) as HTMLElement;
       const statusControl = (): HTMLElement | undefined => {
         const candidates = Array.from(document.querySelectorAll("button,[role=button],[role=combobox],[aria-haspopup],[tabindex],div,span,label"))
@@ -501,7 +565,7 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
         const Pointer = typeof PointerEvent === "function" ? PointerEvent : MouseEvent;
         for (const type of types) node.dispatchEvent(type.startsWith("pointer") ? new Pointer(type, { ...init, pointerId: 1, pointerType: "mouse", isPrimary: true } as PointerEventInit) : new MouseEvent(type, init));
       };
-      const statusCounts = () => { const all = statuses(); const count = (matcher: RegExp) => all.filter((value) => matcher.test(value)).length; return { SENT_ROWS: count(/^sent$/i), CANCELLED_ROWS: count(/^cancell?ed$/i), DRAFT_ROWS: count(/^draft$/i), SCHEDULED_ROWS: count(/^scheduled$/i) }; };
+      const statusCounts = () => { const all = statuses(); const count = (matcher: RegExp) => all.filter((value) => matcher.test(value)).length; return { SENT_ROWS: all.filter(isSentStatus).length, CANCELLED_ROWS: count(/^cancell?ed$/i), DRAFT_ROWS: count(/^draft$/i), SCHEDULED_ROWS: count(/^scheduled$/i) }; };
       const statusFilter: Record<string, unknown> = { initiallySentOnly: onlySent(), statusesBefore: [...new Set(statuses())] };
       const statusFailure = (code: CampaignsFailureCode, message: string) => {
         const chip = statusControl();
@@ -520,8 +584,9 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
       const periodSnapshot = readinessSnapshot;
       readinessSnapshot = () => {
         const chip = statusControl(); const table = resolveTable();
-        return { ...periodSnapshot(), observedStatus: chip ? text(chip).slice(0, 60) : null, tableReady: Boolean(table && renderedRows(table.table).length), rowCount: table ? dataRows(table.table).length : 0,
-          filterApplyAttempts: applications.length, settleDurationMs: (statusFilter.settleDurationMs as number | undefined) ?? null, rowStatuses: [...new Set(statuses())].slice(0, 6) };
+        const evidence = rowStatusEvidence();
+        return { ...periodSnapshot(), observedStatus: chip ? text(chip).slice(0, 60) : null, observedStatusFilter: chip ? text(chip).slice(0, 60) : null, tableReady: Boolean(table && renderedRows(table.table).length), tableStable: (statusFilter.tableStable as boolean | undefined) ?? null, rowCount: table ? dataRows(table.table).length : 0,
+          filterApplyAttempts: applications.length, settleDurationMs: (statusFilter.settleDurationMs as number | undefined) ?? null, rowStatuses: [...new Set(statuses())].slice(0, 6), rowStatusEvidence: evidence.representative, rejectedRows: evidence.rejectedRows };
       };
       const SETTLE_QUIET_MS = 2_000; const MAX_STATUS_APPLICATIONS = 3; const NO_DATA_QUIET_MS = 8_000; const CHIP_MISSING_MAX_MS = 8_000;
       const chipNamesSent = (value: string | null) => Boolean(value && /\bsent\b/i.test(value) && !/\b(?:draft|scheduled|cancell?ed)\b/i.test(value));
@@ -612,16 +677,19 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
       const ensureSentOnly = async (): Promise<{ proof: string } | { failure: CampaignsAdapterResult }> => {
         const initiallySentOnly = Boolean(statusFilter.initiallySentOnly) && applications.length === 0;
         const started = Date.now(); const applicationsAtStart = applications.length;
+        const chipShowedSentBefore = (() => { const chip = statusControl(); return chipNamesSent(chip ? text(chip) : null); })();
         if (!initiallySentOnly && applications.length === 0) {
           const outcome = await applySent();
           if (outcome === "no-control") { failureReason = "CONTROL_NOT_FOUND"; return { failure: statusFailure("TOP_CAMPAIGNS_STATUS_FILTER_NOT_FOUND", "The Campaigns Status filter was not found, so the table could not be limited to Sent campaigns.") }; }
         }
         let lastSignature = ""; let lastChip: string | null | undefined; let lastChangeAt = Date.now(); let stableReads = 0; let lastLoading = false;
         let transitions = 0; let signatureAtLastApplication = tableSignature(); let rerenderedSinceApplication = false; let chipMissingSince: number | null = null;
+        // A filter that already showed Sent when (re-)applied gives the table nothing to re-render: never TABLE_NOT_RERENDERED.
+        let chipNamedSentAtApplication = chipShowedSentBefore;
         for (;;) {
           const chip = statusControl(); const chipText = chip ? text(chip) : null;
           const values = statuses(); const signature = tableSignature(); const busy = loading();
-          const rowsSentOnly = values.length > 0 && values.every((value) => /^sent$/i.test(value));
+          const rowsSentOnly = values.length > 0 && values.every(isSentStatus);
           if (chipNamesSent(chipText)) chipEverNamedSent = true;
           if (signature !== signatureAtLastApplication) rerenderedSinceApplication = true;
           // The chip vanishes while Klaviyo re-renders its toolbar: that is settling, not a wrong state (bounded).
@@ -634,7 +702,7 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
           } else if (rowsSentOnly && !busy) stableReads += 1;
           else stableReads = 0;
           const uiProof = chipNamesSent(chipText) ? "status-chip-names-sent" : menuProvedSentOnly ? "menu-sent-only-checked" : initiallySentOnly && applications.length === 0 ? "table-already-sent-only" : null;
-          Object.assign(statusFilter, { settleTransitions: transitions, lastObservedChip: chipText, lastObservedLoading: busy });
+          Object.assign(statusFilter, { settleTransitions: transitions, lastObservedChip: chipText, lastObservedLoading: busy, tableStable: !busy && (stableReads >= 3 || Date.now() - lastChangeAt >= SETTLE_QUIET_MS) });
           if (stableReads >= 3 && uiProof) {
             statusFilter.settleDurationMs = Date.now() - (firstApplicationAt ?? started);
             return { proof: uiProof };
@@ -648,7 +716,7 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
           }
           // Settled in a wrong state (rows not Sent-only, or the filter does not show Sent): re-apply, within limits.
           if (quiet && !(rowsSentOnly && uiProof) && applications.length - applicationsAtStart < MAX_STATUS_APPLICATIONS && Date.now() < overallDeadline - 4_000) {
-            signatureAtLastApplication = tableSignature(); rerenderedSinceApplication = false; chipMissingSince = null;
+            signatureAtLastApplication = tableSignature(); rerenderedSinceApplication = false; chipMissingSince = null; chipNamedSentAtApplication = chipNamesSent(chipText);
             await applySent();
             lastChip = undefined; lastChangeAt = Date.now();
             continue;
@@ -661,13 +729,13 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
               : applications.some((record) => record.clickNotRegistered) && !chipNamesSent(chipText) && !menuProvedSentOnly ? "CLICK_NOT_REGISTERED"
               : chipEverNamedSent && !chipNamesSent(chipText) && !menuProvedSentOnly ? "FILTER_REVERTED"
               : rowsSentOnly && !uiProof ? "FILTER_UI_NOT_SENT"
-              : values.length > 0 && !rowsSentOnly && !rerenderedSinceApplication ? "TABLE_NOT_RERENDERED"
+              : values.length > 0 && !rowsSentOnly && !rerenderedSinceApplication && !chipNamedSentAtApplication ? "TABLE_NOT_RERENDERED"
               : values.length > 0 && !rowsSentOnly ? "NON_SENT_ROWS_REMAIN"
               : "TIMEOUT";
             if (values.length === 0 && !busy && (chipNamesSent(chipText) || menuProvedSentOnly)) { failureReason = "NO_SENT_CAMPAIGNS"; return { failure: statusFailure("TOP_CAMPAIGNS_NO_DATA", "No Sent campaigns exist for the selected report month.") }; }
             return { failure: statusFailure("TOP_CAMPAIGNS_STATUS_FILTER_NOT_APPLIED", rowsSentOnly
               ? "The rows read Sent-only, but the Status filter itself did not show a Sent-only selection."
-              : `The Campaigns table did not settle to Sent campaigns only after the Status filter was applied (${failureReason}).`) };
+              : `The Campaigns table did not settle to Sent campaigns only after the Status filter was applied (${failureReason}; non-Sent statuses: ${[...new Set(rowStatusEvidence().rejectedRows.map((row) => `"${row.rawStatus}"`))].join(", ") || "none"}).`) };
           }
           await pause(300);
         }
@@ -737,7 +805,7 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
           const cells = cellNodes.map(text);
           return { name: nameOf(cellNodes[indexes.name]), status: cells[indexes.status] ?? "", type: typeOf(cellNodes[indexes.type]), sendDate: indexes.date >= 0 ? cells[indexes.date] ?? null : null, openRate: indexes.open >= 0 ? cells[indexes.open] ?? null : null, clickRate: indexes.click >= 0 ? cells[indexes.click] ?? null : null, placedOrderValue: parseCampaignRevenue(cells[indexes.revenue]), domOrder };
         }).filter((row) => Boolean(row.name));
-        const visibleEligible = parsedRows.filter((row) => row.status.toLocaleLowerCase() === "sent" && row.placedOrderValue !== null && isDateInRange(row.sendDate, request.period, request.clientTimezone));
+        const visibleEligible = parsedRows.filter((row) => isSentStatus(row.status) && row.placedOrderValue !== null && isDateInRange(row.sendDate, request.period, request.clientTimezone));
         const ranked = rankEligibleCampaigns(visibleEligible, request.desiredCount);
         return { table, rowElements, visibleEligible, ranked, fingerprint: JSON.stringify([visibleEligible.length, ranked.map(rowFingerprint)]) };
       };
@@ -796,7 +864,7 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
       // Table rows paint in DOM order, so the crop holds every data row up to the last ranked one.
       const lastRanked = Math.max(...targetRows.map((row) => rowElements.indexOf(row)));
       const shownRows = rowElements.slice(0, lastRanked + 1).filter(isDataRow);
-      const nonSent = shownRows.filter((row) => !/^sent$/i.test(cellsOf(row)[selected.indexes.status] ?? ""));
+      const nonSent = shownRows.filter((row) => !isSentStatus(cellsOf(row)[selected.indexes.status] ?? ""));
       if (nonSent.length) return failure("TOP_CAMPAIGNS_NON_SENT_ROW_IN_VIEW", "A campaign that is not Sent would be visible in the Top Campaigns crop.", { statuses: nonSent.map((row) => cellsOf(row)[selected.indexes.status] ?? "").slice(0, 5), statusFilter });
       const shownValues = shownRows.map((row) => parseCampaignRevenue(cellsOf(row)[selected.indexes.revenue]) ?? Number.NaN);
       const shownDescending = shownValues.every((value, index) => Number.isFinite(value) && (index === 0 || value <= shownValues[index - 1]!));

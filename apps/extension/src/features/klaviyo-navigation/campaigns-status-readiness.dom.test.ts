@@ -25,6 +25,20 @@ const julyRows: Row[] = [["July Fourth Blowout", "Sent", "Email", "Jul 4, 2026 9
 /** The live first-run shape: late listing, wrong saved month, slow table, slow Sent re-render behind a loader, vanishing chip. */
 export const SLOW_ACCOUNT = { pageDelayMs: 24_000, savedMonth: "july", monthApplyDelayMs: 12_000, tableDelayMs: 14_000, statusRenderDelayMs: 14_000, loadingMs: 14_000, chipBlankMs: 3_000, optionStateHidden: true } as const;
 const TOP5 = ["Summer Clearance", "Back to School", "Labor Day Early Access", "SMS Weekend", "SMS Flash Sale"];
+/**
+ * The live Tallow Me Pretty table (2026-12-07): Status filter already Sent, Placed Order, the month's rows fully
+ * rendered — Email campaigns read "Sent", SMS campaigns read "1 of 1 sent". The client name is not used anywhere.
+ */
+const liveEmailSmsRows: Row[] = [
+  ["Black Friday Early Access", "Sent", "Email", "Aug 27, 2026 8:00 AM", "$8,940.00"],
+  ["BlackFriday_SMS_1127", "1 of 1 sent", "SMS", "Aug 27, 2026 11:00 AM", "$7,215.40"],
+  ["Cyber Week Preview", "Sent", "Email", "Aug 24, 2026 9:00 AM", "$5,880.10"],
+  ["VIP35_Existing", "1 of 1 sent", "SMS", "Aug 21, 2026 6:00 PM", "$4,120.00"],
+  ["Gift Guide", "Sent", "Email", "Aug 18, 2026 9:00 AM", "$2,300.55"],
+  ["VIP35_PS_Migrated", "1 of 1 sent", "SMS", "Aug 21, 2026 6:05 PM", "$1,875.25"],
+  ["Weekend Reminder", "Sent", "Email", "Aug 9, 2026 9:00 AM", "$640.00"],
+];
+const LIVE_TOP5 = ["Black Friday Early Access", "BlackFriday_SMS_1127", "Cyber Week Preview", "VIP35_Existing", "Gift Guide"];
 
 interface Model {
   rows?: Row[]; account?: string;
@@ -34,6 +48,8 @@ interface Model {
   ignoredSentClicks?: number; optionStateHidden?: boolean; menuOpens?: boolean;
   monthApplyDelayMs?: number; ignoredMonthApplies?: number; revertMonthOnceAfterStatus?: boolean;
   staleRowsWhileLoading?: boolean; neverSettles?: boolean;
+  /** Campaign names Klaviyo keeps showing whatever the Status filter (a genuinely non-Sent row that will not go). */
+  alwaysShown?: string[];
 }
 let listeners = new AbortController();
 const rect = (left = 10, top = 20, width = 400, height = 40) => ({ x: left, y: top, width, height, left, top, right: left + width, bottom: top + height, toJSON: () => ({}) }) as DOMRect;
@@ -48,7 +64,9 @@ function klaviyo(model: Model = {}) {
   const amount = (value: string) => Number(value.replace(/[^0-9.]/g, "")) || -1;
   const renderRows = (visibleStatuses: Set<string>) => {
     const source = state.month === AUGUST ? rows : julyRows;
-    const shown = source.filter((row) => !visibleStatuses.size || visibleStatuses.has(row[1])).sort((a, b) => amount(b[4]) - amount(a[4]));
+    // Klaviyo's own Status filter groups SMS "N of N sent" under Sent (and a partial send under Sending).
+    const group = (status: string) => { const counted = status.trim().match(/^(\d+) of (\d+) sent$/i); return counted ? (counted[1] === counted[2] ? "Sent" : "Sending") : /^sent$/i.test(status.trim()) ? "Sent" : status.trim(); };
+    const shown = source.filter((row) => !visibleStatuses.size || visibleStatuses.has(group(row[1])) || (model.alwaysShown ?? []).includes(row[0])).sort((a, b) => amount(b[4]) - amount(a[4]));
     document.querySelector("tbody")!.innerHTML = shown.map((cells) => `<tr>${cells.map((cell, index) => index === 3 ? `<td>${cell}</td><td>40%</td><td>2%</td>` : `<td>${cell}</td>`).join("")}</tr>`).join("");
   };
   const renderToolbar = () => {
@@ -275,6 +293,76 @@ describe("Top 5 Campaigns: Status = Sent readiness handshake (one Start, every a
     for (const key of ["client", "requestedMonth", "observedMonth", "requestedStatus", "observedStatus", "pageUrl", "pageIdentity", "loadingState", "tableReady", "rowCount", "filterApplyAttempts", "monthApplyAttempts", "settleDurationMs", "attemptDurationMs", "finalFailureReason", "stageTimings"]) expect(snapshot, key).toHaveProperty(key);
     expect(snapshot).toMatchObject({ client: "Acme Home", requestedMonth: "2026-08-01 – 2026-08-31", requestedStatus: "Sent", pageUrl: "https://www.klaviyo.com/omnicampaigns", pageIdentity: "Campaigns", tableReady: true });
     expect(JSON.stringify(outcome)).not.toContain("secret");
+  });
+});
+
+describe("Email \"Sent\" + SMS \"N of N sent\" rows under Status = Sent (live table shape, 2026-12-07)", () => {
+  const evidenceOf = (outcome: CampaignsAdapterResult) => readiness(outcome).rowStatusEvidence as Array<Record<string, unknown>>;
+
+  it("LIVE REGRESSION: saved Status = Sent, Email Sent + SMS 1 of 1 sent, fully rendered — PASS on one run, SMS ranked", async () => {
+    const page = klaviyo({ rows: liveEmailSmsRows, savedStatus: "Sent" });
+    const outcome = await runOnce();
+    expect(describeOutcome(outcome)).toBe("ok");
+    if (!outcome.ok) return;
+    expect(outcome.evidence.rows.map((row) => [row.name, row.type, row.status])).toEqual(LIVE_TOP5.map((name) => [name, liveEmailSmsRows.find((row) => row[0] === name)![2], "Sent"]));
+    expect(page.statusApplications).toBe(0);
+    expect(readiness(outcome)).toMatchObject({ filterApplyAttempts: 0, observedStatusFilter: "Status: Sent", rowCount: 7, rejectedRows: [], tableStable: true });
+    expect(evidenceOf(outcome)).toEqual(expect.arrayContaining([{ campaignType: "email", rawStatus: "Sent", normalizedStatus: "SENT" }, { campaignType: "sms", rawStatus: "1 of 1 sent", normalizedStatus: "SENT" }]));
+  });
+
+  it("4 + 13. saved Status = All with Draft/Scheduled/Canceled: Sent applied, mixed Email + SMS rows accepted", async () => {
+    klaviyo({ rows: [...liveEmailSmsRows, ["Holiday Draft", "Draft", "Email", "", "—"], ["Dec Teaser", "Scheduled", "SMS", "Sep 1, 2026 9:00 AM", "—"], ["Old SMS", "Canceled", "SMS", "Aug 3, 2026 9:00 AM", "—"]] });
+    const outcome = await runOnce();
+    expect(describeOutcome(outcome)).toBe("ok");
+    expect(outcome.ok && outcome.evidence.rows.map((row) => row.name)).toEqual(LIVE_TOP5);
+    expect(readiness(outcome)).toMatchObject({ filterApplyAttempts: 1, rejectedRows: [] });
+  });
+
+  it("5. the mixed Email/SMS table becomes stable after a slow re-render behind a loader", async () => {
+    klaviyo({ rows: [...liveEmailSmsRows, ["Holiday Draft", "Draft", "Email", "", "—"]], statusRenderDelayMs: 8_000, loadingMs: 8_000 });
+    const outcome = await runOnce();
+    expect(describeOutcome(outcome)).toBe("ok");
+    expect(outcome.ok && outcome.evidence.rows.map((row) => row.name)).toEqual(LIVE_TOP5);
+  });
+
+  it("3, 6, 7. SMS \"2 of 2 sent\", lowercase \"sent\" and padded \" Sent \" are all Sent", async () => {
+    klaviyo({ savedStatus: "Sent", rows: [["Two-part SMS", "2 of 2 sent", "SMS", "Aug 12, 2026 9:00 AM", "$3,000.00"], ["Lower", "sent", "Email", "Aug 11, 2026 9:00 AM", "$2,000.00"], ["Padded", "  Sent  ", "Email", "Aug 10, 2026 9:00 AM", "$1,000.00"]] });
+    const outcome = await runOnce();
+    expect(describeOutcome(outcome)).toBe("ok");
+    expect(outcome.ok && outcome.evidence.rows.map((row) => [row.name, row.status])).toEqual([["Two-part SMS", "Sent"], ["Lower", "Sent"], ["Padded", "Sent"]]);
+  });
+
+  it("14. Status filter Sent + a real Draft row that stays: fails, naming the Draft row (not TABLE_NOT_RERENDERED)", async () => {
+    klaviyo({ rows: [...liveEmailSmsRows, ["Holiday Draft", "Draft", "Email", "", "—"]], savedStatus: "Sent", alwaysShown: ["Holiday Draft"] });
+    const outcome = await runOnce();
+    expect(outcome).toMatchObject({ ok: false, code: "TOP_CAMPAIGNS_STATUS_FILTER_NOT_APPLIED", diagnostics: { topCampaigns: { finalFailureReason: "NON_SENT_ROWS_REMAIN", observedStatusFilter: "Status: Sent", rejectedRows: [{ campaign: "Holiday Draft", campaignType: "email", rawStatus: "Draft", normalizedStatus: "DRAFT" }] } } });
+    expect(outcome.ok ? "" : outcome.message).toContain('non-Sent statuses: "Draft"');
+  });
+
+  it("12. a partially sent SMS (\"1 of 2 sent\") is not treated as Sent", async () => {
+    klaviyo({ rows: [...liveEmailSmsRows, ["Half SMS", "1 of 2 sent", "SMS", "Aug 15, 2026 9:00 AM", "$99,999.00"]], savedStatus: "Sent", alwaysShown: ["Half SMS"] });
+    const outcome = await runOnce();
+    expect(outcome).toMatchObject({ ok: false, code: "TOP_CAMPAIGNS_STATUS_FILTER_NOT_APPLIED", diagnostics: { topCampaigns: { rejectedRows: [{ campaign: "Half SMS", campaignType: "sms", rawStatus: "1 of 2 sent", normalizedStatus: "PARTIALLY_SENT" }] } } });
+  });
+
+  it("8–10. Draft, Scheduled and Cancelled rows left in view are each rejected", async () => {
+    for (const status of ["Draft", "Scheduled", "Cancelled"]) {
+      klaviyo({ rows: [...liveEmailSmsRows, ["Stray", status, "Email", "Aug 15, 2026 9:00 AM", "—"]], savedStatus: "Sent", alwaysShown: ["Stray"] });
+      const outcome = await runOnce();
+      expect(outcome, status).toMatchObject({ ok: false, code: "TOP_CAMPAIGNS_STATUS_FILTER_NOT_APPLIED", diagnostics: { topCampaigns: { rejectedRows: [{ campaign: "Stray", rawStatus: status }] } } });
+      listeners.abort(); listeners = new AbortController(); vi.restoreAllMocks(); document.body.innerHTML = "";
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "requestAnimationFrame"] });
+    }
+  });
+
+  it("16. a month that never applies still fails (mixed Email + SMS rows do not loosen the month)", async () => {
+    klaviyo({ rows: liveEmailSmsRows, savedStatus: "Sent", savedMonth: "july", ignoredMonthApplies: Number.POSITIVE_INFINITY });
+    expect(await runOnce()).toMatchObject({ ok: false, code: "REPORT_PERIOD_NOT_CONFIRMED", diagnostics: { topCampaigns: { finalFailureReason: "WRONG_MONTH_REMAINED" } } });
+  });
+
+  it("17. a wrong account still fails at once with mixed Email + SMS rows", async () => {
+    klaviyo({ rows: liveEmailSmsRows, savedStatus: "Sent", account: "Other Brand" });
+    expect(await runOnce()).toMatchObject({ ok: false, code: "CAMPAIGNS_ACCOUNT_UNPROVEN" });
   });
 });
 

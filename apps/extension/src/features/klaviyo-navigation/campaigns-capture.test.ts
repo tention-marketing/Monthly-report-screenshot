@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { campaignChannel, campaignPeriodMatchesUrl, formatCampaignDateInput, parseCampaignRevenue, rankEligibleCampaigns, TOP_CAMPAIGN_ROW_COUNT, type CampaignRow, visibleCampaignPeriodText } from "./campaigns-capture.js";
+import { campaignChannel, campaignPeriodMatchesUrl, classifyCampaignStatus, formatCampaignDateInput, parseCampaignRevenue, prepareCampaignsCaptureDocument, rankEligibleCampaigns, TOP_CAMPAIGN_ROW_COUNT, type CampaignRow, visibleCampaignPeriodText } from "./campaigns-capture.js";
 
 const row = (overrides: Partial<CampaignRow> = {}): CampaignRow => ({ name: "Campaign", type: "Email", status: "Sent", sendDate: "Aug 10, 2026", openRate: "42%", clickRate: "2%", placedOrderValue: 1, domOrder: 0, ...overrides });
 
@@ -62,5 +62,46 @@ describe("Top Campaigns Type column", () => {
     expect(campaignChannel(["", "  ", null])).toBeNull();
     expect(campaignChannel(["A/B test"])).toBeNull();
     expect(campaignChannel(["Email", "SMS"])).toBeNull();
+  });
+});
+
+describe("Klaviyo campaign Status classification (Email \"Sent\" and SMS \"N of N sent\")", () => {
+  it("1–3, 6, 7. Email Sent and fully sent SMS forms are SENT, tolerating case, whitespace and a repeated label", () => {
+    for (const value of ["Sent", "sent", "SENT", "  Sent  ", "Sent\n", "1 of 1 sent", "2 of 2 sent", "12 of 12 Sent", "1  of  1   sent", " 1 of 1 sent ", "Sent Sent", "1 of 1 sent 1 of 1 sent", "1 of 1 sent1 of 1 sent"]) {
+      expect(classifyCampaignStatus(value), JSON.stringify(value)).toBe("SENT");
+    }
+  });
+  it("8–12. Draft, Scheduled, Cancelled and partial or zero sends are never SENT", () => {
+    expect(classifyCampaignStatus("Draft")).toBe("DRAFT");
+    expect(classifyCampaignStatus("Scheduled")).toBe("SCHEDULED");
+    expect(classifyCampaignStatus("Cancelled")).toBe("CANCELLED");
+    expect(classifyCampaignStatus("Canceled")).toBe("CANCELLED");
+    expect(classifyCampaignStatus("0 of 1 sent")).toBe("PARTIALLY_SENT");
+    expect(classifyCampaignStatus("1 of 2 sent")).toBe("PARTIALLY_SENT");
+    expect(classifyCampaignStatus("0 of 0 sent")).toBe("UNKNOWN");
+    expect(classifyCampaignStatus("3 of 2 sent")).toBe("UNKNOWN");
+    for (const value of ["Sending", "Preparing to send", "Adding recipients", "Smart sending", "Paused"]) expect(classifyCampaignStatus(value)).not.toBe("SENT");
+    // Text merely containing "sent" is not a status.
+    for (const value of ["Not sent", "Unsent", "Sent?", "sent to 1", "Resent", "", null, undefined]) expect(classifyCampaignStatus(value), JSON.stringify(value)).not.toBe("SENT");
+  });
+  it("ranks fully sent SMS campaigns with Email ones; partial sends are not eligible", () => {
+    const rows = [
+      row({ name: "Email A", status: "Sent", placedOrderValue: 900, domOrder: 0 }),
+      row({ name: "BlackFriday_SMS_1127", type: "SMS", status: "1 of 1 sent", placedOrderValue: 1_200, domOrder: 1 }),
+      row({ name: "VIP35_Existing", type: "SMS", status: "1 of 1 sent", placedOrderValue: 300, domOrder: 2 }),
+      row({ name: "Half SMS", type: "SMS", status: "1 of 2 sent", placedOrderValue: 5_000, domOrder: 3 }),
+      row({ name: "Draft", status: "Draft", placedOrderValue: 9_000, domOrder: 4 }),
+    ];
+    expect(rankEligibleCampaigns(rows, 5).map(({ name }) => name)).toEqual(["BlackFriday_SMS_1127", "Email A", "VIP35_Existing"]);
+  });
+  it("the copy inside the injected adapter is identical to the exported classifier", () => {
+    const body = (source: string, start: number) => { let depth = 0; for (let index = source.indexOf("{", start); index < source.length; index += 1) { if (source[index] === "{") depth += 1; if (source[index] === "}" && --depth === 0) return source.slice(start, index + 1); } return ""; };
+    const exported = classifyCampaignStatus.toString();
+    const adapter = prepareCampaignsCaptureDocument.toString();
+    // The bundler renames the inner copy (classifyCampaignStatus2) to avoid the module-level name.
+    const injected = body(adapter, adapter.search(/function classifyCampaignStatus\d*\(/));
+    const canonical = (source: string) => source.replace(/classifyCampaignStatus\d*/g, "classifyCampaignStatus").replace(/\s+/g, "");
+    expect(injected.length).toBeGreaterThan(100);
+    expect(canonical(injected)).toBe(canonical(exported));
   });
 });
