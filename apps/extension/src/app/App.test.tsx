@@ -2023,6 +2023,8 @@ describe("client onboarding (phase 1) before monthly reports (phase 2)", () => {
     }
     const search = () => screen.getByRole("searchbox", { name: "Search clients" });
     const listed = () => within(screen.getByRole("region", { name: "Clients" })).queryAllByRole("listitem").map((item) => item.querySelector("strong")!.textContent);
+    const addButtons = () => screen.queryAllByRole("button", { name: "+ Add New Client" });
+    const isBefore = (first: Element, second: Element) => Boolean(first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING);
 
     it("shows the search field under the Clients heading and above the first client", async () => {
       start();
@@ -2109,7 +2111,7 @@ describe("client onboarding (phase 1) before monthly reports (phase 2)", () => {
       expect(listed()).toEqual(["Arozen"]);
     });
 
-    it("keyboard: focus search, type, Tab past × to the first result, Enter opens it; Escape clears", async () => {
+    it("keyboard: focus search, type, Tab past × and Add New Client to the first result, Enter opens it; Escape clears", async () => {
       const { user } = start();
       await screen.findByRole("button", { name: "Arozen READY" });
       search().focus();
@@ -2121,15 +2123,88 @@ describe("client onboarding (phase 1) before monthly reports (phase 2)", () => {
       await user.tab();
       expect(screen.getByRole("button", { name: "Clear search" })).toHaveFocus();
       await user.tab();
+      expect(screen.getByRole("button", { name: "+ Add New Client" })).toHaveFocus();
+      await user.tab();
       expect(screen.getByRole("button", { name: "Bud Naked SETUP INCOMPLETE" })).toHaveFocus();
       await user.keyboard("{Enter}");
       expect(within(await screen.findByRole("main", { name: "Client Detail" })).getByRole("heading", { name: "Bud Naked" })).toBeInTheDocument();
     });
 
-    it("no search field when there are no clients yet", async () => {
-      renderOnboarding(backend([]).api);
+    it("7. with no clients yet: the search field and + Add New Client are still there, and the first client can be added", async () => {
+      const { api } = backend([]);
+      const user = userEvent.setup(); renderOnboarding(api);
       expect(await screen.findByText(/No clients yet/)).toBeInTheDocument();
-      expect(screen.queryByRole("searchbox")).toBeNull();
+      expect(search()).toBeInTheDocument();
+      expect(addButtons()).toHaveLength(1);
+      expect(isBefore(search(), addButtons()[0]!)).toBe(true);
+      await user.click(addButtons()[0]!);
+      expect(await screen.findByRole("region", { name: "Add New Client" })).toBeInTheDocument();
+    });
+
+    describe("+ Add New Client sits directly under Search clients (moved, not duplicated)", () => {
+      it("1–3. order: heading → search → the one Add New Client → client list; nothing remains at the bottom", async () => {
+        start();
+        await screen.findByRole("button", { name: "Arozen READY" });
+        const clients = screen.getByRole("region", { name: "Clients" });
+        expect(addButtons()).toHaveLength(1);
+        const add = addButtons()[0]!;
+        const firstClient = within(clients).getAllByRole("listitem")[0]!;
+        const heading = screen.getByRole("heading", { name: "Clients" });
+        expect(isBefore(heading, search())).toBe(true);
+        expect(isBefore(search(), add)).toBe(true);
+        expect(isBefore(add, firstClient)).toBe(true);
+        // The list is the last thing in the Clients card: no Add button after it.
+        const list = within(clients).getByRole("list");
+        expect([...clients.querySelectorAll("button")].filter((button) => isBefore(list, button) && !list.contains(button))).toEqual([]);
+        // Same green primary button as before.
+        expect(add).toHaveClass("primary");
+        expect(add).toHaveTextContent(/^\+ Add New Client$/);
+      });
+
+      it("4. opens the existing Add Client workflow, unchanged, and Back returns to Clients", async () => {
+        const { api, user } = start();
+        await screen.findByRole("button", { name: "Arozen READY" });
+        await user.click(addButtons()[0]!);
+        const form = await screen.findByRole("region", { name: "Add New Client" });
+        expect(within(form).getByLabelText("Client Name")).toBeInTheDocument();
+        expect(api.createClient).not.toHaveBeenCalled();
+        await user.click(screen.getByRole("button", { name: "← Clients" }));
+        expect(await screen.findByRole("button", { name: "Arozen READY" })).toBeInTheDocument();
+        expect(addButtons()).toHaveLength(1);
+      });
+
+      it("5 + 6 + 8. stays visible while searching and with No clients found; search works as before", async () => {
+        const { user } = start();
+        await screen.findByRole("button", { name: "Arozen READY" });
+        await user.type(search(), "Arozen");
+        expect(listed()).toEqual(["Arozen"]);
+        expect(addButtons()).toHaveLength(1);
+        expect(isBefore(search(), addButtons()[0]!)).toBe(true);
+        await user.clear(search()); await user.type(search(), "Brand New Co");
+        expect(screen.getByText("No clients found.")).toBeInTheDocument();
+        expect(addButtons()).toHaveLength(1);
+        expect(isBefore(addButtons()[0]!, screen.getByText("No clients found."))).toBe(true);
+        // Searched, not found, add it right away: the typed search is not used as the client name.
+        await user.click(addButtons()[0]!);
+        expect(within(await screen.findByRole("region", { name: "Add New Client" })).getByLabelText("Client Name")).toHaveValue("");
+      });
+
+      it("9 + 10. client navigation and Back still work from the reordered list", async () => {
+        const { user } = start();
+        await screen.findByRole("button", { name: "Arozen READY" });
+        await user.click(screen.getByRole("button", { name: "Chrome Horse, LLC READY" }));
+        expect(within(await screen.findByRole("main", { name: "Client Detail" })).getByRole("heading", { name: "Chrome Horse, LLC" })).toBeInTheDocument();
+        await user.click(screen.getByRole("button", { name: "← Clients" }));
+        expect(await screen.findByRole("button", { name: "Chrome Horse, LLC READY" })).toBeInTheDocument();
+        expect(addButtons()).toHaveLength(1);
+      });
+
+      it("stays a single disabled button while the API is unavailable", async () => {
+        renderOnboarding(mockApi({ health: vi.fn().mockRejectedValue(new ApiError("NETWORK_ERROR", "offline", null)) }));
+        expect(await screen.findByText("API unavailable")).toBeInTheDocument();
+        expect(addButtons()).toHaveLength(1);
+        expect(addButtons()[0]).toBeDisabled();
+      });
     });
   });
 

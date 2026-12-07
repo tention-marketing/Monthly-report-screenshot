@@ -105,18 +105,19 @@ export function ClientsWorkspace({ api, connected, now, discovery, initialClient
     <div className="section-heading"><div><p className="kicker">Tention Reports</p><h1>Clients</h1></div></div>
     {loadError && <p role="alert" className="field-error">{loadError}</p>}
     {clientNotice && <p role="status" className="notice success-notice">{clientNotice}</p>}
-    {setups === null ? <p className="support-copy">{connected ? "Loading clients…" : "Connect to the reporting API to load clients."}</p>
-      : setups.length === 0 ? <p className="empty">No clients yet. Add a client to set it up once; monthly reports reuse that setup.</p>
-        : <><div className="client-search" role="search">
+    {/* Search, then the one Add New Client action (always visible: while searching, with no results, with no clients), then the list. */}
+    {setups !== null && <div className="client-search" role="search">
           <svg className="client-search-icon" aria-hidden="true" viewBox="0 0 16 16" width="14" height="14"><circle cx="7" cy="7" r="5" fill="none" stroke="currentColor" strokeWidth="1.6" /><path d="M11 11l3.5 3.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
           <input ref={searchInput} type="search" aria-label="Search clients" placeholder="Search clients..." value={clientQuery} autoComplete="off" spellCheck={false}
             onChange={(event) => setClientQuery(event.target.value)} onKeyDown={(event) => { if (event.key === "Escape" && clientQuery) { event.preventDefault(); setClientQuery(""); } }} />
           {clientQuery && <button type="button" className="client-search-clear" aria-label="Clear search" onClick={() => { setClientQuery(""); searchInput.current?.focus(); }}>×</button>}
-        </div>
-        {visibleSetups!.length === 0 ? <p className="empty client-search-empty" role="status">No clients found.</p>
+        </div>}
+    <div className="client-add"><button className="primary" disabled={!connected} onClick={() => setView({ kind: "add" })}>+ Add New Client</button></div>
+    {setups === null ? <p className="support-copy">{connected ? "Loading clients…" : "Connect to the reporting API to load clients."}</p>
+      : setups.length === 0 ? <p className="empty">No clients yet. Add a client to set it up once; monthly reports reuse that setup.</p>
+        : visibleSetups!.length === 0 ? <p className="empty client-search-empty" role="status">No clients found.</p>
           : <ul className="client-list">{visibleSetups!.map((setup) => <li key={setup.clientId}><button className="client-row" onClick={() => setView({ kind: "detail", clientId: setup.clientId })} aria-label={`${setup.name} ${STATUS_LABEL[setup.status]}`}>
-          <strong>{setup.name}</strong><span className={`setup-status ${setup.status.toLowerCase()}`}>{STATUS_LABEL[setup.status]}</span></button></li>)}</ul>}</>}
-    <button className="primary" disabled={!connected} onClick={() => setView({ kind: "add" })}>+ Add New Client</button>
+          <strong>{setup.name}</strong><span className={`setup-status ${setup.status.toLowerCase()}`}>{STATUS_LABEL[setup.status]}</span></button></li>)}</ul>}
   </section>;
 }
 

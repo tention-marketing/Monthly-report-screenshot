@@ -133,6 +133,8 @@ details p { margin: 7px 0; }
 .client-search-clear { position: absolute; top: 50%; right: 6px; width: 30px; height: 30px; padding: 0; border: 0; border-radius: 8px; color: #68706c; background: transparent; font-size: 18px; line-height: 1; transform: translateY(-50%); }
 .client-search-clear:hover { color: #172026; background: #f1f2ef; }
 .client-search-empty { margin: 0 0 14px; }
+.client-add { margin: 0 0 12px; }
+.client-list:last-child, .client-search-empty:last-child { margin-bottom: 0; }
 .setup-status { padding: 4px 8px; border-radius: 999px; font-size: 10px; font-weight: 800; letter-spacing: .06em; white-space: nowrap; }
 .setup-status.ready { color: #17633f; background: #e5f4ea; }
 .setup-status.incomplete { color: #835b0c; background: #fff0c7; }
