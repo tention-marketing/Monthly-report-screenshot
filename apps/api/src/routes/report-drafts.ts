@@ -1,11 +1,12 @@
 import {
-  applyAutomatedValidation, applyClientProfileCurrency, applyReportEvent, createReportDraft, finalGenerationDataBlockers, ReportDomainError, ReportPersistenceError,
+  applyAutomatedValidation, applyClientProfileCurrency, applyReportEvent, createReportDraft, createWeeklyReportDraft, finalGenerationDataBlockers, ReportDomainError, ReportPersistenceError,
   replacementInvalidatesCaptureReview, replaceScreenshotAndInvalidateCaptureReview,
   upsertScreenshotMetadata, validateReportDraft, type ClientDeletionRepository, type ClientReportTargetsRepository, type ReportDraftRepository, type ReportEvent,
 } from "@tention/report-domain";
 import {
   clientReportSnapshot, clientSetupBlockers, type ClientSetupBlocker,
   reportMonthSchema, screenshotRecordSchema, screenshotSourceProofSchema, screenshotTypeSchema, sectionConfigurationSchema,
+  capturedReportPeriodSchema, isoDateSchema, reportTypeOf, reportTypeSchema,
 } from "@tention/report-schema";
 import type { FastifyPluginAsync, FastifyReply } from "fastify";
 import { z, ZodError } from "zod";
@@ -20,7 +21,7 @@ import { loadPendingImport } from "../reports/automatic-capture-review.js";
 import { REPORT_CAPTURE_SPEC_V1, reportPdfArtifactSchema, screenshotSectionMapping, type ReportDraft, type ReportPdfArtifact, type ScreenshotType } from "@tention/report-schema";
 import { deliverArtifactToDrive, syncArtifactGoogleDoc, type PdfDriveDelivery, type ReportGoogleDocSync } from "../delivery/google-drive-delivery.js";
 import { renderReportGoogleDocHtml } from "../reports/report-google-doc.js";
-import { assertReportMonthConsistent, finalPdfFilename, ReportMonthMismatchError } from "../reports/report-month-safety.js";
+import { assertReportPeriodConsistent, finalPdfFilename, ReportMonthMismatchError } from "../reports/report-month-safety.js";
 
 interface RouteOptions {
   repository: ReportDraftRepository; clientReportTargetsRepository: ClientReportTargetsRepository;
@@ -46,9 +47,17 @@ export class ClientSetupIncompleteError extends Error {
 const clientRequestSchema = z.object({
   id: z.string().min(1), name: z.string().min(1).optional(), timezone: z.string().min(1).optional(),
 }).strict();
-const createRequestSchema = z.object({
-  client: clientRequestSchema, reportMonth: reportMonthSchema, sections: sectionConfigurationSchema,
+/**
+ * Monthly (unchanged request shape; reportType may be omitted) or weekly: the Week Ending (last completed day in the
+ * client's timezone); the week is end−6 … end. A start date is optional and must then equal end−6.
+ */
+const monthlyCreateRequestSchema = z.object({
+  client: clientRequestSchema, reportType: z.literal("monthly").optional(), reportMonth: reportMonthSchema, sections: sectionConfigurationSchema,
 }).strict();
+const weeklyCreateRequestSchema = z.object({
+  client: clientRequestSchema, reportType: z.literal("weekly"), periodEnd: isoDateSchema.optional(), periodStart: isoDateSchema.optional(), sections: sectionConfigurationSchema,
+}).strict().refine((value) => Boolean(value.periodEnd || value.periodStart), { message: "A weekly report needs its Week Ending (periodEnd).", path: ["periodEnd"] });
+const createRequestSchema = z.union([monthlyCreateRequestSchema, weeklyCreateRequestSchema]);
 const eventRequestSchema = z.object({ event: z.enum([
   "START_DATA_FETCH", "DATA_FETCH_SUCCEEDED", "DATA_FETCH_FAILED", "MARK_CAPTURES_INCOMPLETE",
   "SUBMIT_FOR_REVIEW", "APPROVE", "START_GENERATION", "GENERATION_SUCCEEDED",
@@ -80,12 +89,25 @@ const AUTOMATIC_CAPTURE_ORIGIN = "live_acceptance_import" as const;
 const automaticImageHeadersSchema = imageUploadHeadersSchema.extend({
   "x-expected-client-id": z.string().min(1),
   "x-expected-report-month": z.string().regex(/^\d{4}-\d{2}$/),
+  /** Required for weekly reports: the exact week the extension captured for. */
+  "x-expected-report-type": reportTypeSchema.optional(),
+  "x-expected-period-start": isoDateSchema.optional(),
+  "x-expected-period-end": isoDateSchema.optional(),
 });
+/** Weekly captures carry their exact week; monthly captures carry nothing new, so their records are unchanged. */
+function capturedPeriodStamp(draft: ReportDraft): { reportPeriod?: { startDate: string; endDate: string } } {
+  return reportTypeOf(draft) === "weekly" ? { reportPeriod: { startDate: draft.period.startDate, endDate: draft.period.endDate } } : {};
+}
 const reviewRequestSchema = z.object({ expectedVersion: z.number().int().positive(), expectedSha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
 const listQuerySchema = z.object({
   clientId: z.string().min(1).optional(),
   year: z.coerce.number().int().min(2000).max(9999).optional(),
   month: z.coerce.number().int().min(1).max(12).optional(),
+  reportType: reportTypeSchema.optional(),
+  periodStart: isoDateSchema.optional(),
+  periodEnd: isoDateSchema.optional(),
+  /** Most recent first; absent returns every match (the pre-weekly behaviour). */
+  limit: z.coerce.number().int().min(1).max(500).optional(),
 }).strict();
 
 export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, options) => {
@@ -96,8 +118,11 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
         .filter((draft) => query.clientId === undefined || draft.client.id === query.clientId)
         .filter((draft) => query.year === undefined || draft.reportMonth.year === query.year)
         .filter((draft) => query.month === undefined || draft.reportMonth.month === query.month)
+        .filter((draft) => query.reportType === undefined || reportTypeOf(draft) === query.reportType)
+        .filter((draft) => query.periodStart === undefined || draft.period.startDate === query.periodStart)
+        .filter((draft) => query.periodEnd === undefined || draft.period.endDate === query.periodEnd)
         .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt) || left.id.localeCompare(right.id));
-      return drafts;
+      return query.limit === undefined ? drafts : drafts.slice(0, query.limit);
     } catch (error) { return sendError(reply, error); }
   });
 
@@ -108,9 +133,13 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
       const ready = await ensureClientSetupReady(body.client.id);
       const client = await resolveReportClient(body.client, options.clientReportTargetsRepository);
       if (!client.ok) return reply.code(client.status).send({ error: client.error, message: client.message });
-      const draft = createReportDraft({ ...body, client: ready ? clientReportSnapshot(ready) : client.value }, { now: options.now() });
+      const reportClient = ready ? clientReportSnapshot(ready) : client.value;
+      // Weekly and monthly reports share the same client configuration; only the period rules differ.
+      const draft = body.reportType === "weekly"
+        ? createWeeklyReportDraft({ client: reportClient, periodStart: body.periodStart ?? null, periodEnd: body.periodEnd ?? null, sections: body.sections }, { now: options.now() })
+        : createReportDraft({ client: reportClient, reportMonth: body.reportMonth, sections: body.sections }, { now: options.now() });
       const creationBlocker = draft.validation.errors.find(({ code }) =>
-        code === "REPORT_MONTH_INCOMPLETE" || code === "INVALID_CLIENT_TIMEZONE");
+        code === "REPORT_MONTH_INCOMPLETE" || code === "REPORT_PERIOD_INCOMPLETE" || code === "INVALID_CLIENT_TIMEZONE");
       if (creationBlocker) return reply.code(400).send({ error: creationBlocker.code, message: creationBlocker.message });
       const stored = await options.repository.create(draft);
       return reply.code(201).send(stored);
@@ -253,7 +282,7 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
         const asset = await options.screenshotStorage.put(storageKey, request.body);
         savedStorageKey = asset.storageKey;
         const screenshot = screenshotRecordSchema.parse({
-          id: assetId, clientId: draft.client.id, reportMonth: draft.reportMonth, type: routeType,
+          id: assetId, clientId: draft.client.id, reportMonth: draft.reportMonth, ...capturedPeriodStamp(draft), type: routeType,
           capturedAt, sourceUrl: normalizeSourceUrl(headers["x-source-url"]),
           width: dimensions.width, height: dimensions.height, approved: true, approvedAt: capturedAt, captureOrigin: "extension_manual",
           periodConfirmed: true, storageKey: asset.storageKey, mimeType: "image/png",
@@ -309,6 +338,9 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
       const headers = automaticImageHeadersSchema.parse(request.headers);
       if (headers["x-expected-client-id"] !== draft.client.id) return reply.code(409).send({ error: "REPORT_CLIENT_MISMATCH", message: "This capture was made for another client; it was not saved." });
       if (headers["x-expected-report-month"] !== `${draft.reportMonth.year}-${String(draft.reportMonth.month).padStart(2, "0")}`) return reply.code(409).send({ error: "REPORT_MONTH_MISMATCH", message: "This capture was made for another report month; it was not saved." });
+      // A weekly capture must name this exact week; a monthly report never accepts a weekly capture.
+      if ((headers["x-expected-report-type"] ?? "monthly") !== reportTypeOf(draft)) return reply.code(409).send({ error: "REPORT_TYPE_MISMATCH", message: `This capture was made for a ${headers["x-expected-report-type"] ?? "monthly"} report; this is a ${reportTypeOf(draft)} report. It was not saved.` });
+      if (reportTypeOf(draft) === "weekly" && (headers["x-expected-period-start"] !== draft.period.startDate || headers["x-expected-period-end"] !== draft.period.endDate)) return reply.code(409).send({ error: "REPORT_PERIOD_MISMATCH", message: "This capture was made for another reporting week; it was not saved." });
       ensureExpectedVersion(draft.version, headers["x-expected-version"]);
       if (draft.status === "generating") return reply.code(409).send({ error: "REPORT_GENERATING", message: "A final report is being generated; captures cannot change now." });
       const spec = REPORT_CAPTURE_SPEC_V1.find((entry) => entry.screenshotType === routeType);
@@ -336,7 +368,7 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
         savedStorageKey = asset.storageKey;
         if (asset.sha256 !== incomingSha) throw new ScreenshotStorageError("STORAGE_ERROR", "Stored screenshot bytes do not match the upload.");
         const screenshot = screenshotRecordSchema.parse({
-          id: assetId, clientId: draft.client.id, reportMonth: draft.reportMonth, type: routeType, capturedAt, sourceUrl,
+          id: assetId, clientId: draft.client.id, reportMonth: draft.reportMonth, ...capturedPeriodStamp(draft), type: routeType, capturedAt, sourceUrl,
           width: dimensions.width, height: dimensions.height, approved: false, approvedAt: null, captureOrigin: AUTOMATIC_CAPTURE_ORIGIN,
           periodConfirmed: true, storageKey: asset.storageKey, mimeType: "image/png", byteSize: asset.byteSize, sha256: asset.sha256,
           sourceProof: proof, automatedValidatedAt: null,
@@ -356,7 +388,7 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
           throw new ReportPersistenceError("PERSISTENCE_DATA_INVALID", "Saved automatic capture could not be confirmed in the canonical report.");
         }
         if (previous?.storageKey && previous.storageKey !== asset.storageKey) void options.screenshotStorage.delete(previous.storageKey).catch(() => undefined);
-        return { reportId: saved.id, clientId: saved.client.id, reportMonth: saved.reportMonth, screenshotType: routeType, screenshotRecordId: persisted.id, captureStatus: "automatic_pass" as const, sha256: persisted.sha256!, report: saved };
+        return { reportId: saved.id, clientId: saved.client.id, reportMonth: saved.reportMonth, ...(reportTypeOf(saved) === "weekly" ? { reportType: "weekly" as const, period: { startDate: saved.period.startDate, endDate: saved.period.endDate } } : {}), screenshotType: routeType, screenshotRecordId: persisted.id, captureStatus: "automatic_pass" as const, sha256: persisted.sha256!, report: saved };
       } catch (error) {
         if (savedStorageKey && !metadataSaveCompleted) await options.screenshotStorage.delete(savedStorageKey).catch(() => undefined);
         throw error;
@@ -453,7 +485,7 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
       const draft = await options.repository.getById(request.params.id);
       if (!draft) return reply.code(404).send({ error: "REPORT_NOT_FOUND" });
       await ensureClientSetupReady(draft.client.id);
-      assertReportMonthConsistent(draft);
+      assertReportPeriodConsistent(draft);
       const model = await buildReportDocumentModel(draft, options.screenshotStorage, options.now());
       const artifact = await options.repository.getArtifactForFingerprint(draft.id, model.sourceFingerprint);
       if (!artifact) return reply.code(404).send({ error: "PDF_ARTIFACT_STALE", message: "No current generated PDF exists for the reviewed screenshot set." });
@@ -472,7 +504,7 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
       const draft = await options.repository.getById(request.params.id);
       if (!draft) return reply.code(404).send({ error: "REPORT_NOT_FOUND" });
       await ensureClientSetupReady(draft.client.id);
-      assertReportMonthConsistent(draft);
+      assertReportPeriodConsistent(draft);
       const model = await buildReportDocumentModel(draft, options.screenshotStorage, options.now());
       const artifact = await options.repository.getArtifactForFingerprint(draft.id, model.sourceFingerprint);
       if (!artifact) return reply.code(404).send({ error: "PDF_ARTIFACT_STALE", message: "Generate the PDF for the approved report before creating its Google Doc." });
@@ -492,7 +524,7 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
       const draft = await options.repository.getById(request.params.id);
       if (!draft) return reply.code(404).send({ error: "REPORT_NOT_FOUND" });
       await ensureClientSetupReady(draft.client.id);
-      assertReportMonthConsistent(draft);
+      assertReportPeriodConsistent(draft);
       const model = await buildReportDocumentModel(draft, options.screenshotStorage, options.now());
       const artifact = await options.repository.getArtifactForFingerprint(draft.id, model.sourceFingerprint);
       if (!artifact) return reply.code(404).send({ error: "PDF_ARTIFACT_STALE", message: "Generate the PDF for this report before adopting its Google Doc." });
@@ -516,7 +548,7 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
     return delivered;
   }
 
-  const generateRequestSchema = z.object({ expectedVersion: z.number().int().positive(), expectedReportMonth: reportMonthSchema.optional() }).strict();
+  const generateRequestSchema = z.object({ expectedVersion: z.number().int().positive(), expectedReportMonth: reportMonthSchema.optional(), expectedPeriod: capturedReportPeriodSchema.optional() }).strict();
 
   /**
    * Canonical PDF, then Drive PDF, then Google Doc, from a report whose captures already passed review or machine
@@ -564,7 +596,7 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
       if (!draft) return reply.code(404).send({ error: "REPORT_NOT_FOUND" });
       ensureExpectedVersion(draft.version, body.expectedVersion);
       // Fails closed before rendering, Drive or the Doc are touched when any month reference disagrees.
-      assertReportMonthConsistent(draft, body.expectedReportMonth);
+      assertReportPeriodConsistent(draft, { reportMonth: body.expectedReportMonth, period: body.expectedPeriod });
       await ensureClientSetupReady(draft.client.id);
       return await generateFinal(reply, draft, body.expectedVersion);
     } catch (error) { return sendError(reply, error); }
@@ -582,7 +614,7 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
       let draft = await options.repository.getById(request.params.id);
       if (!draft) return reply.code(404).send({ error: "REPORT_NOT_FOUND" });
       ensureExpectedVersion(draft.version, body.expectedVersion);
-      assertReportMonthConsistent(draft, body.expectedReportMonth);
+      assertReportPeriodConsistent(draft, { reportMonth: body.expectedReportMonth, period: body.expectedPeriod });
       await ensureClientSetupReady(draft.client.id);
       if (draft.status === "generating") throw new ReportDomainError("ILLEGAL_REPORT_TRANSITION", "A final report is already being generated.");
       if (draft.status === "ready_for_review" || draft.status === "approved") return await generateFinal(reply, draft, draft.version);

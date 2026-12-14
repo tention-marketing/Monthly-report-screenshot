@@ -4,6 +4,7 @@ import { createScreenshotSourceProof, matchesReportCaptureSpec, screenshotSource
 import type { ApiClient, AutomaticCaptureSectionResult } from "@tention/api-client";
 import type { AutoCaptureFailureState, AutoCaptureService, AutoCaptureState, ExecutiveSummaryAutoCaptureRequest } from "./auto-capture-service.js";
 import type { ChecklistItem } from "../report-checklist/checklist.js";
+import { formatCalendarRange } from "../../lib/dates/month-options.js";
 import { configuredAutomaticCaptureUrl } from "../screenshot-capture/capture-source-url.js";
 import { mapViewportCropToImage } from "../screenshot-capture/crop-geometry.js";
 import type { BusinessReviewTargetBounds } from "../klaviyo-navigation/business-review-capture.js";
@@ -369,7 +370,7 @@ export function LocalAutomaticAcceptanceRun({ api, report, targets, plan, servic
       <div className="actions"><button autoFocus onClick={() => setConfirmLeave(false)}>Keep Capturing</button><button className="primary" onClick={() => { stopRequested.current = true; setStopping(true); setConfirmLeave(false); }}>Stop & Go Back</button></div>
     </div>}
     {stopping && running && <p role="status" className="notice">Stopping after the current section… Its capture is saved first, then you return to the report.</p>}
-    <p className="kicker">Automatic Capture</p><h1>{running ? "Automatic capture running" : paused ? "Automatic capture paused" : passed === plan.length ? "Automatic Capture Complete" : "Automatic capture finished"}</h1><p className="report-month">{report.client.name}</p><p className="support-copy">Extension build {EXTENSION_BUILD}</p>
+    <p className="kicker">Automatic Capture</p><h1>{running ? "Automatic capture running" : paused ? "Automatic capture paused" : passed === plan.length ? "Automatic Capture Complete" : "Automatic capture finished"}</h1><p className="report-month">{report.client.name}</p>{report.reportType === "weekly" && <p className="capture-period">Weekly · {formatCalendarRange(report.period.startDate, report.period.endDate)} compared to {formatCalendarRange(report.period.previousStartDate, report.period.previousEndDate)}</p>}<p className="support-copy">Extension build {EXTENSION_BUILD}</p>
     {!running && <h2>AUTOMATIC CAPTURE RESULTS</h2>}
     <p className="support-copy">{running ? "Each section is verified and saved on the report before the next one starts. No review is needed between sections." : paused ? `${results.find(({ status }) => status === "FAIL")?.label ?? "The current section"} needs attention. Sections that passed are saved on the report; later sections were not started. Resume captures only what is missing.` : passed === plan.length ? `${passed}/${plan.length} PASS · saved on this report. The final report is generated automatically; human review is optional.` : "Automatic capture finished."}</p>
     {current && <p role="status" className="notice">{position(current.section)} {current.label} — {current.phase} (attempt {current.attempt}/{MAX_ATTEMPTS})…</p>}

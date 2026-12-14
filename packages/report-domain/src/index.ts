@@ -1,11 +1,11 @@
-import { getReportPeriod, isCompletedMonthAtInstant } from "@tention/report-core";
+import { getReportPeriod, getWeeklyReportPeriodEnding, isCompletedMonthAtInstant, isCompletedPeriodAtInstant, isValidCalendarDate, resolveWeeklyReportPeriod, weeklyBucketMonth } from "@tention/report-core";
 import { ReportPersistenceError } from "./persistence-error.js";
 export * from "./persistence-error.js";
 export * from "./client-report-targets.js";
 export * from "./client-id.js";
 export * from "./client-deletion.js";
 import {
-  isAcceptedCapture, isValidIanaTimeZone, matchesReportCaptureSpec, REPORT_CAPTURE_SPEC_V1, reportCaptureSpecByScreenshotType, TOP_CAMPAIGNS_LIMIT, reportSectionKeySchema, screenshotSectionMapping,
+  isAcceptedCapture, isValidIanaTimeZone, reportTypeOf, matchesReportCaptureSpec, REPORT_CAPTURE_SPEC_V1, reportCaptureSpecByScreenshotType, TOP_CAMPAIGNS_LIMIT, reportSectionKeySchema, screenshotSectionMapping,
   type ClientSummary, type ReportDraft, type ReportMonth, type ReportSectionKey,
   type ReportStatus, type ReportValidationIssue, type ReportValidationState,
   reportDraftSchema, reportLifecycleEventSchema, type ReportLifecycleEvent,
@@ -18,7 +18,9 @@ export type ValidationIssueCode =
   | "REQUIRED_SCREENSHOT_MISSING" | "REQUIRED_SCREENSHOT_UNAPPROVED"
   | "REQUIRED_SCREENSHOT_PERIOD_UNCONFIRMED" | "REQUIRED_SCREENSHOT_ASSET_MISSING"
   | "DUPLICATE_SCREENSHOT_TYPE" | "DUPLICATE_SCREENSHOT_SOURCE" | "SCREENSHOT_SOURCE_PROOF_MISSING" | "SCREENSHOT_SOURCE_IDENTITY_MISMATCH" | "SCREENSHOT_SOURCE_URL_MISMATCH" | "SCREENSHOT_SOURCE_PERIOD_MISMATCH" | "DISABLED_SECTION_SCREENSHOT_PRESENT"
-  | "UNKNOWN_SECTION_CONFIGURATION";
+  | "UNKNOWN_SECTION_CONFIGURATION"
+  // Weekly reports only.
+  | "REPORT_PERIOD_INCOMPLETE" | "INVALID_WEEKLY_PERIOD" | "SCREENSHOT_PERIOD_MISMATCH";
 
 export type ReportEvent =
   | "START_DATA_FETCH" | "DATA_FETCH_SUCCEEDED" | "DATA_FETCH_FAILED"
@@ -40,6 +42,53 @@ export class ReportDomainError extends Error {
     message: string,
     public readonly validation?: ReportValidationState,
   ) { super(message); this.name = "ReportDomainError"; }
+}
+
+export interface CreateWeeklyReportDraftInput {
+  client: ClientSummary;
+  /**
+   * The Week Ending (last completed day). The week is end−6 … end. This is how weekly reports are chosen; a start date
+   * alone is still accepted so a stored or scripted start resolves to the same deterministic week.
+   */
+  periodEnd?: string | null;
+  /** Optional; when given with periodEnd it must equal end−6 (a week is never stretched or shrunk). */
+  periodStart?: string | null;
+  sections: SectionConfiguration;
+}
+
+/**
+ * A weekly report: exactly seven calendar days from any start date, compared with the seven days before. Its
+ * `reportMonth` is only the month the week starts in (a storage bucket); the report is identified by its exact dates.
+ */
+export function createWeeklyReportDraft(input: CreateWeeklyReportDraftInput, context: CreateReportDraftContext): ReportDraft {
+  if (!input.periodStart && !input.periodEnd) throw new ReportDomainError("INVALID_WEEKLY_PERIOD", "A weekly report needs its Week Ending date.");
+  if (input.periodEnd && !isValidCalendarDate(input.periodEnd)) throw new ReportDomainError("INVALID_WEEKLY_PERIOD", "Week Ending must be a real calendar date (YYYY-MM-DD).");
+  const start = input.periodStart ?? getWeeklyReportPeriodEnding(input.periodEnd!).startDate;
+  const resolved = resolveWeeklyReportPeriod(start, input.periodEnd);
+  if (!resolved.ok) throw new ReportDomainError("INVALID_WEEKLY_PERIOD", resolved.message);
+  const timestamp = validInstant(context.now).toISOString();
+  const draft: ReportDraft = {
+    id: context.id ?? crypto.randomUUID(),
+    client: input.client,
+    reportType: "weekly",
+    reportMonth: weeklyBucketMonth(resolved.period.startDate),
+    period: resolved.period,
+    status: "draft",
+    sections: { ...input.sections },
+    screenshots: [],
+    validation: { status: "pending", errors: [], warnings: [] },
+    version: 1,
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  };
+  return { ...draft, validation: validateReportDraft(draft, context) };
+}
+
+/** True when a screenshot was made for exactly this report: same client, same month bucket and, for weekly, same week. */
+export function screenshotBelongsToReportPeriod(screenshot: Pick<ScreenshotRecord, "reportMonth" | "reportPeriod">, draft: Pick<ReportDraft, "reportType" | "reportMonth" | "period">): boolean {
+  if (!sameMonth(screenshot.reportMonth, draft.reportMonth)) return false;
+  if (reportTypeOf(draft) !== "weekly") return screenshot.reportPeriod === undefined;
+  return screenshot.reportPeriod?.startDate === draft.period.startDate && screenshot.reportPeriod.endDate === draft.period.endDate;
 }
 
 export function createReportDraft(input: CreateReportDraftInput, context: CreateReportDraftContext): ReportDraft {
@@ -101,14 +150,29 @@ export function validateReportDraft(draft: ReportDraft, context: DomainContext):
     (severity === "error" ? errors : warnings).push({ code, severity, message, ...details });
   };
 
-  if (!isValidIanaTimeZone(draft.client.timezone)) {
-    issue("INVALID_CLIENT_TIMEZONE", "error", "Client timezone must be a valid IANA timezone.", { field: "client.timezone" });
-  } else if (!isCompletedMonthAtInstant(draft.reportMonth, validInstant(context.now), draft.client.timezone)) {
-    issue("REPORT_MONTH_INCOMPLETE", "error", "Report month must be complete in the client's timezone.", { field: "reportMonth" });
-  }
+  const weekly = reportTypeOf(draft) === "weekly";
+  if (!weekly) {
+    if (!isValidIanaTimeZone(draft.client.timezone)) {
+      issue("INVALID_CLIENT_TIMEZONE", "error", "Client timezone must be a valid IANA timezone.", { field: "client.timezone" });
+    } else if (!isCompletedMonthAtInstant(draft.reportMonth, validInstant(context.now), draft.client.timezone)) {
+      issue("REPORT_MONTH_INCOMPLETE", "error", "Report month must be complete in the client's timezone.", { field: "reportMonth" });
+    }
 
-  if (JSON.stringify(draft.period) !== JSON.stringify(getReportPeriod(draft.reportMonth))) {
-    issue("REPORT_PERIOD_MISMATCH", "error", "Stored period does not match the derived report month.", { field: "period" });
+    if (JSON.stringify(draft.period) !== JSON.stringify(getReportPeriod(draft.reportMonth))) {
+      issue("REPORT_PERIOD_MISMATCH", "error", "Stored period does not match the derived report month.", { field: "period" });
+    }
+  } else {
+    // Weekly: the stored period must be exactly the seven days from its start, compared with the seven days before,
+    // bucketed under its start month, and over in the client's timezone.
+    const resolved = resolveWeeklyReportPeriod(draft.period.startDate, draft.period.endDate);
+    if (!resolved.ok || JSON.stringify(draft.period) !== JSON.stringify(resolved.period) || !sameMonth(draft.reportMonth, weeklyBucketMonth(draft.period.startDate))) {
+      issue("REPORT_PERIOD_MISMATCH", "error", "Stored weekly period is not exactly seven days with the immediately previous seven-day comparison.", { field: "period" });
+    }
+    if (!isValidIanaTimeZone(draft.client.timezone)) {
+      issue("INVALID_CLIENT_TIMEZONE", "error", "Client timezone must be a valid IANA timezone.", { field: "client.timezone" });
+    } else if (resolved.ok && !isCompletedPeriodAtInstant(draft.period.endDate, validInstant(context.now), draft.client.timezone)) {
+      issue("REPORT_PERIOD_INCOMPLETE", "error", "The Week Ending must be a completed day in the client's timezone (not today or a future date).", { field: "period" });
+    }
   }
 
   const knownSections = new Set<string>(reportSectionKeySchema.options);
@@ -125,6 +189,7 @@ export function validateReportDraft(draft: ReportDraft, context: DomainContext):
     byType.set(screenshot.type, matches);
     if (screenshot.clientId !== draft.client.id) issue("SCREENSHOT_CLIENT_MISMATCH", "error", "Screenshot belongs to another client.", { screenshotType: screenshot.type });
     if (!sameMonth(screenshot.reportMonth, draft.reportMonth)) issue("SCREENSHOT_MONTH_MISMATCH", "error", "Screenshot metadata belongs to another report month.", { screenshotType: screenshot.type });
+    else if (!screenshotBelongsToReportPeriod(screenshot, draft)) issue("SCREENSHOT_PERIOD_MISMATCH", "error", "Screenshot metadata belongs to another reporting period.", { screenshotType: screenshot.type });
     const section = screenshotSectionMapping[screenshot.type];
     if (screenshot.type === "list_growth") continue; // retained only so historical drafts remain readable.
     if (draft.sections[section] === "disabled") issue("DISABLED_SECTION_SCREENSHOT_PRESENT", "warning", "A disabled section has screenshot metadata.", { section, screenshotType: screenshot.type });
@@ -149,7 +214,7 @@ export function validateReportDraft(draft: ReportDraft, context: DomainContext):
     if (type === "list_growth") continue;
     if (!isCurrentRequiredCapture(section, draft)) continue;
     const candidates = (byType.get(type) ?? []).filter((screenshot) =>
-      screenshot.clientId === draft.client.id && sameMonth(screenshot.reportMonth, draft.reportMonth));
+      screenshot.clientId === draft.client.id && screenshotBelongsToReportPeriod(screenshot, draft));
     if (candidates.length === 0) {
       issue("REQUIRED_SCREENSHOT_MISSING", "error", "A required section is missing screenshot metadata.", { section, screenshotType: type });
     } else if (!candidates.some(isAcceptedCapture)) {
@@ -274,6 +339,7 @@ export function upsertScreenshotMetadataBatch(
     if (byType.has(screenshot.type)) throw new ReportDomainError("DUPLICATE_SCREENSHOT_TYPE", "A screenshot batch contains the same section more than once.");
     if (screenshot.clientId !== draft.client.id) throw new ReportDomainError("SCREENSHOT_CLIENT_MISMATCH", "Screenshot belongs to another client.");
     if (!sameMonth(screenshot.reportMonth, draft.reportMonth)) throw new ReportDomainError("SCREENSHOT_MONTH_MISMATCH", "Screenshot belongs to another report month.");
+    if (!screenshotBelongsToReportPeriod(screenshot, draft)) throw new ReportDomainError("SCREENSHOT_PERIOD_MISMATCH", "Screenshot belongs to another reporting period.");
     byType.set(screenshot.type, screenshot);
   }
   if (!screenshots.length) return draft;
@@ -306,6 +372,7 @@ function withUpdatedScreenshotMetadata(
   if (screenshot.type !== routeType) throw new ReportDomainError("SCREENSHOT_TYPE_MISMATCH", "Route and payload screenshot types differ.");
   if (screenshot.clientId !== draft.client.id) throw new ReportDomainError("SCREENSHOT_CLIENT_MISMATCH", "Screenshot belongs to another client.");
   if (!sameMonth(screenshot.reportMonth, draft.reportMonth)) throw new ReportDomainError("SCREENSHOT_MONTH_MISMATCH", "Screenshot belongs to another report month.");
+  if (!screenshotBelongsToReportPeriod(screenshot, draft)) throw new ReportDomainError("SCREENSHOT_PERIOD_MISMATCH", "Screenshot belongs to another reporting period.");
   const screenshots = [...draft.screenshots.filter(({ type }) => type !== routeType), screenshot];
   const next = { ...draft, screenshots };
   return { ...next, validation: validateReportDraft(next, context) };
@@ -337,8 +404,8 @@ export class InMemoryReportDraftRepository implements ReportDraftRepository {
   private readonly artifacts = new Map<string, ReportPdfArtifact[]>();
   async create(draft: ReportDraft): Promise<ReportDraft> {
     const parsed = parseDraft(draft);
-    if ([...this.drafts.values()].some((stored) => sameClientMonth(stored, parsed))) {
-      throw new ReportPersistenceError("REPORT_DRAFT_ALREADY_EXISTS", "A report draft already exists for this client and month.");
+    if ([...this.drafts.values()].some((stored) => sameReportIdentityKey(stored, parsed))) {
+      throw new ReportPersistenceError("REPORT_DRAFT_ALREADY_EXISTS", reportTypeOf(parsed) === "weekly" ? "A weekly report already exists for this client and week." : "A report draft already exists for this client and month.");
     }
     this.drafts.set(parsed.id, structuredClone(parsed));
     this.history.set(parsed.id, [createHistoryEvent(parsed, "REPORT_CREATED", null, parsed.status)]);
@@ -460,13 +527,20 @@ function parseDraft(value: ReportDraft): ReportDraft {
 }
 
 function sameIdentity(left: ReportDraft, right: ReportDraft): boolean {
-  return left.id === right.id && left.client.id === right.client.id &&
-    left.reportMonth.year === right.reportMonth.year && left.reportMonth.month === right.reportMonth.month;
+  return left.id === right.id && sameReportIdentityKey(left, right);
 }
 
-function sameClientMonth(left: ReportDraft, right: ReportDraft): boolean {
-  return left.client.id === right.client.id && left.reportMonth.year === right.reportMonth.year &&
-    left.reportMonth.month === right.reportMonth.month;
+/**
+ * The canonical report identity. Monthly: client + month. Weekly: client + exact start and end dates. A monthly and a
+ * weekly report never share an identity, even for the same client and dates.
+ */
+export function reportIdentityKey(draft: Pick<ReportDraft, "client" | "reportType" | "reportMonth" | "period">): string {
+  return reportTypeOf(draft) === "weekly"
+    ? JSON.stringify(["weekly", draft.client.id, draft.period.startDate, draft.period.endDate])
+    : JSON.stringify(["monthly", draft.client.id, draft.reportMonth.year, draft.reportMonth.month]);
+}
+function sameReportIdentityKey(left: ReportDraft, right: ReportDraft): boolean {
+  return reportIdentityKey(left) === reportIdentityKey(right);
 }
 
 function createHistoryEvent(

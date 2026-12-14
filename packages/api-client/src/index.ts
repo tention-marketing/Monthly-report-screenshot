@@ -15,13 +15,28 @@ export interface DevelopmentReviewPdfStatus {
   developmentOnly: true;
 }
 export type ReportMutationEvent = Exclude<ReportLifecycleEventType, "REPORT_CREATED">;
-export interface CreateReportDraftRequest {
+export type CreateReportDraftRequest = {
   /** A set-up client is identified by id alone; the API freezes its saved configuration onto the report. */
   client: { id: string; name?: string; timezone?: string };
-  reportMonth: { year: number; month: number };
   sections: Record<string, "required" | "optional" | "disabled">;
+} & (
+  | { reportType?: "monthly"; reportMonth: { year: number; month: number } }
+  /** Weekly: the Week Ending (last completed day in the client's timezone); the API derives the seven days and comparison. */
+  | { reportType: "weekly"; periodEnd: string; periodStart?: string }
+);
+export interface ReportDraftFilters { clientId?: string; year?: number; month?: number; reportType?: "monthly" | "weekly"; periodStart?: string; periodEnd?: string; limit?: number }
+/**
+ * What the user is looking at when they generate: the report month (monthly) or the exact week (weekly). The backend
+ * refuses a mismatch (REPORT_MONTH_MISMATCH / REPORT_PERIOD_MISMATCH).
+ */
+export type ReportPeriodExpectation = ReportMonth | { period: { startDate: string; endDate: string } };
+/** The expectation for a report: its month when monthly, its exact week when weekly. */
+export function reportPeriodExpectation(report: Pick<ReportDraft, "reportType" | "reportMonth" | "period">): ReportPeriodExpectation {
+  return report.reportType === "weekly" ? { period: { startDate: report.period.startDate, endDate: report.period.endDate } } : report.reportMonth;
 }
-export interface ReportDraftFilters { clientId?: string; year?: number; month?: number }
+function expectationBody(expected: ReportPeriodExpectation): Record<string, unknown> {
+  return "period" in expected ? { expectedPeriod: expected.period } : { expectedReportMonth: expected };
+}
 export type ApiErrorCode =
   | "NETWORK_ERROR" | "REPORT_NOT_FOUND" | "REPORT_VERSION_CONFLICT"
   | "REPORT_DRAFT_ALREADY_EXISTS" | "INVALID_REQUEST" | "REPORT_VALIDATION_FAILED"
@@ -142,6 +157,10 @@ export function createApiClient(options: ApiClientOptions) {
       if (filters.clientId !== undefined) query.set("clientId", filters.clientId);
       if (filters.year !== undefined) query.set("year", String(filters.year));
       if (filters.month !== undefined) query.set("month", String(filters.month));
+      if (filters.reportType !== undefined) query.set("reportType", filters.reportType);
+      if (filters.periodStart !== undefined) query.set("periodStart", filters.periodStart);
+      if (filters.periodEnd !== undefined) query.set("periodEnd", filters.periodEnd);
+      if (filters.limit !== undefined) query.set("limit", String(filters.limit));
       const suffix = query.size ? `?${query.toString()}` : "";
       return z.array(reportDraftSchema).parse(await requestJson(request, `${baseUrl}/api/v1/report-drafts${suffix}`));
     },
@@ -217,14 +236,16 @@ export function createApiClient(options: ApiClientOptions) {
      * automatic capture (never a human approval). Confirmed by the acknowledgement, the local SHA-256 and a canonical
      * reload; anything else throws, so the runner never advances on an unconfirmed save.
      */
-    async saveAutomaticCapture(report: Pick<ReportDraft, "id" | "version" | "client" | "reportMonth">, type: ScreenshotType, input: { sourceUrl: string; sourceProof: unknown; image: Blob }): Promise<ReportDraft> {
+    async saveAutomaticCapture(report: Pick<ReportDraft, "id" | "version" | "client" | "reportMonth"> & Partial<Pick<ReportDraft, "reportType" | "period">>, type: ScreenshotType, input: { sourceUrl: string; sourceProof: unknown; image: Blob }): Promise<ReportDraft> {
       const parsedProof = screenshotSourceProofSchema.safeParse(input.sourceProof);
       if (!parsedProof.success) throw new ApiError("SCREENSHOT_SOURCE_PROOF_INVALID", "The capture proof does not match the capture proof contract.", null, parsedProof.error.issues);
       const sourceProof = parsedProof.data;
       const month = `${report.reportMonth.year}-${String(report.reportMonth.month).padStart(2, "0")}`;
       const body = await requestJson(request, `${baseUrl}/api/v1/report-drafts/${encodeURIComponent(report.id)}/screenshots/${type}/automatic-image`, {
         method: "PUT",
-        headers: { "content-type": "image/png", "x-expected-version": String(report.version), "x-period-confirmed": "true", "x-capture-proof": asciiJson(sourceProof), "x-source-url": input.sourceUrl, "x-expected-client-id": report.client.id, "x-expected-report-month": month },
+        headers: { "content-type": "image/png", "x-expected-version": String(report.version), "x-period-confirmed": "true", "x-capture-proof": asciiJson(sourceProof), "x-source-url": input.sourceUrl, "x-expected-client-id": report.client.id, "x-expected-report-month": month,
+          // A weekly capture names its exact week; monthly requests are unchanged.
+          ...(report.reportType === "weekly" && report.period ? { "x-expected-report-type": "weekly", "x-expected-period-start": report.period.startDate, "x-expected-period-end": report.period.endDate } : {}) },
         body: input.image,
       });
       const ack = z.object({ reportId: z.string(), clientId: z.string(), screenshotType: z.string(), screenshotRecordId: z.string(), captureStatus: z.literal("automatic_pass"), sha256: z.string().regex(/^[a-f0-9]{64}$/), report: reportDraftSchema }).safeParse(body);
@@ -232,7 +253,9 @@ export function createApiClient(options: ApiClientOptions) {
       if (await sha256(input.image) !== ack.data.sha256) throw new ApiError("SCREENSHOT_SHA256_MISMATCH", "The stored screenshot hash did not match the captured PNG bytes.", 200);
       const canonical = reportDraftSchema.parse(await requestJson(request, `${baseUrl}/api/v1/report-drafts/${encodeURIComponent(report.id)}`));
       const persisted = canonical.screenshots.find((shot) => shot.type === type);
-      if (canonical.id !== report.id || canonical.client.id !== report.client.id || canonical.reportMonth.year !== report.reportMonth.year || canonical.reportMonth.month !== report.reportMonth.month
+      const weekMatches = report.reportType !== "weekly" || (canonical.reportType === "weekly" && canonical.period.startDate === report.period?.startDate && canonical.period.endDate === report.period?.endDate
+        && persisted?.reportPeriod?.startDate === report.period?.startDate && persisted?.reportPeriod?.endDate === report.period?.endDate);
+      if (canonical.id !== report.id || canonical.client.id !== report.client.id || canonical.reportMonth.year !== report.reportMonth.year || canonical.reportMonth.month !== report.reportMonth.month || !weekMatches
         || canonical.version < ack.data.report.version || !persisted || persisted.id !== ack.data.screenshotRecordId || persisted.sha256 !== ack.data.sha256
         || !persisted.periodConfirmed || JSON.stringify(persisted.sourceProof) !== JSON.stringify(sourceProof)) {
         throw new ApiError("SCREENSHOT_PERSISTENCE_NOT_CONFIRMED", "The canonical report reload did not contain the saved automatic capture.", 200);
@@ -333,16 +356,16 @@ export function createApiClient(options: ApiClientOptions) {
       return reportDraftSchema.parse(await requestJson(request, `${baseUrl}/api/v1/report-drafts/${id}/events`, jsonRequest("POST", { expectedVersion, event })));
     },
     /** The month the user is looking at travels with the request; the backend refuses a mismatch (REPORT_MONTH_MISMATCH). */
-    async generatePdf(id: string, expectedVersion: number, expectedReportMonth?: ReportMonth): Promise<ReportGenerationResult> {
-      return reportGenerationResultSchema.parse(await requestJson(request, `${baseUrl}/api/v1/report-drafts/${id}/generate`, jsonRequest("POST", expectedReportMonth ? { expectedVersion, expectedReportMonth } : { expectedVersion })));
+    async generatePdf(id: string, expectedVersion: number, expected?: ReportPeriodExpectation): Promise<ReportGenerationResult> {
+      return reportGenerationResultSchema.parse(await requestJson(request, `${baseUrl}/api/v1/report-drafts/${id}/generate`, jsonRequest("POST", expected ? { expectedVersion, ...expectationBody(expected) } : { expectedVersion })));
     },
     /**
      * Automatic capture → final report with no human approval: the backend re-verifies every automatic capture's stored
      * bytes, records machine validation (never an approval), then generates the PDF, Drive PDF and Google Doc. Returns
      * the existing artifact when the same captures were already generated.
      */
-    async autoGenerateFinalReport(id: string, expectedVersion: number, expectedReportMonth: ReportMonth): Promise<ReportGenerationResult> {
-      return reportGenerationResultSchema.parse(await requestJson(request, `${baseUrl}/api/v1/report-drafts/${encodeURIComponent(id)}/auto-generate`, jsonRequest("POST", { expectedVersion, expectedReportMonth })));
+    async autoGenerateFinalReport(id: string, expectedVersion: number, expected: ReportPeriodExpectation): Promise<ReportGenerationResult> {
+      return reportGenerationResultSchema.parse(await requestJson(request, `${baseUrl}/api/v1/report-drafts/${encodeURIComponent(id)}/auto-generate`, jsonRequest("POST", { expectedVersion, ...expectationBody(expected) })));
     },
     async getCurrentPdfArtifact(id: string): Promise<ReportPdfArtifact> {
       return reportPdfArtifactSchema.parse(await requestJson(request, `${baseUrl}/api/v1/report-drafts/${id}/pdf-artifact`));

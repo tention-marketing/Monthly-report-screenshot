@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ApiError, type ApiClient, type DevelopmentReviewPdfStatus, type ReportMutationEvent } from "@tention/api-client";
+import { ApiError, reportPeriodExpectation, type ApiClient, type DevelopmentReviewPdfStatus, type ReportMutationEvent } from "@tention/api-client";
 import { extensionApiBaseUrl } from "../lib/api/client.js";
 import {
   automaticCaptureTypesForSections, finalGenerationDataBlockers, isAcceptedCapture, isValidIanaTimeZone, klaviyoAccountDisplayName, reportCover, screenshotTypeSchema,
@@ -17,7 +17,7 @@ import { approveAllAndFinalize, approveAllBlockers, autoGenerationBlockers, Fina
 import type { ToolbarInvocationDiagnostics } from "../features/klaviyo-navigation/active-tab-grant.js";
 import type { CampaignsSourceInspectionResult } from "../features/klaviyo-navigation/campaigns-source-inspector.js";
 import {
-  formatCalendarRange, formatReportMonth, toMonthValue,
+  formatCalendarRange, formatReportMonth, formatReportPeriodTitle, isWeeklyReport, reportTypeLabel, toMonthValue,
 } from "../lib/dates/month-options.js";
 import { ClientTargetEditor, supportedTimeZones, targetInput } from "../features/clients/client-targets.js";
 import { BackNavigation } from "../features/navigation/BackNavigation.js";
@@ -213,7 +213,7 @@ export function App({ api, captureService = unavailableCaptureService, navigatio
     setDeleteBusy(true); setDeleteError(null);
     try {
       await api.deleteReportDraft(deleteTarget.id, deleteTarget.version);
-      setNotice(`${formatReportMonth(deleteTarget.reportMonth)} report deleted.`); setDeleteTarget(null); setDeleteConfirmation("");
+      setNotice(`${isWeeklyReport(deleteTarget) ? `Weekly ${formatReportPeriodTitle(deleteTarget)}` : formatReportMonth(deleteTarget.reportMonth)} report deleted.`); setDeleteTarget(null); setDeleteConfirmation("");
       await reconcileRemovedReport(deleteTarget.id, deleteTarget.client.id);
     } catch (caught) {
       setDeleteError(caught instanceof ApiError && caught.code === "REPORT_VERSION_CONFLICT"
@@ -251,8 +251,19 @@ function Home({ api, connected, recent, notice, now, discovery, reportSync, retu
   </main>;
 }
 
+/** Recent reports, newest first, each labelled Monthly or Weekly; filterable by type. Shows a bounded page at a time. */
+const RECENT_PAGE = 25;
 function RecentReports({ reports, onOpen, onRequestDelete }: { reports: ReportDraft[]; onOpen(id: string): void; onRequestDelete(report: ReportDraft): void }) {
-  return <section className="card"><h2>Recent Reports</h2>{reports.length === 0 ? <p className="empty">No reports yet.</p> : <ul className="recent-list">{reports.map((report) => <li key={report.id}><div className="recent-report"><strong>{report.client.name}</strong><span>{formatReportMonth(report.reportMonth)} · {humanize(report.status)}</span><small>Updated {new Date(report.updatedAt).toLocaleString()}</small></div><div className="recent-actions"><button onClick={() => onOpen(report.id)}>Open Report</button><button className="danger" onClick={() => onRequestDelete(report)}>Delete Report</button></div></li>)}</ul>}</section>;
+  const [filter, setFilter] = useState<"all" | "monthly" | "weekly">("all");
+  const [shown, setShown] = useState(RECENT_PAGE);
+  const filtered = reports.filter((report) => filter === "all" || (filter === "weekly") === isWeeklyReport(report));
+  const visible = filtered.slice(0, shown);
+  const hasBoth = reports.some(isWeeklyReport) && reports.some((report) => !isWeeklyReport(report));
+  return <section className="card"><h2>Recent Reports</h2>
+    {(hasBoth || filter !== "all") && <div className="segmented" role="group" aria-label="Report type filter">{(["all", "monthly", "weekly"] as const).map((value) => <button key={value} aria-pressed={filter === value} className={filter === value ? "selected" : ""} onClick={() => { setFilter(value); setShown(RECENT_PAGE); }}>{value === "all" ? "All" : value === "monthly" ? "Monthly" : "Weekly"}</button>)}</div>}
+    {filtered.length === 0 ? <p className="empty">{reports.length === 0 ? "No reports yet." : `No ${filter} reports yet.`}</p> : <ul className="recent-list">{visible.map((report) => <li key={report.id}><div className="recent-report"><span className={`report-type-badge ${isWeeklyReport(report) ? "weekly" : "monthly"}`}>{reportTypeLabel(report)}</span><strong>{report.client.name}</strong><span>{formatReportPeriodTitle(report)} · {humanize(report.status)}</span><small>Updated {new Date(report.updatedAt).toLocaleString()}</small></div><div className="recent-actions"><button onClick={() => onOpen(report.id)}>Open Report</button><button className="danger" onClick={() => onRequestDelete(report)}>Delete Report</button></div></li>)}</ul>}
+    {filtered.length > visible.length && <button className="text-button" onClick={() => setShown((count) => count + RECENT_PAGE)}>Show more ({filtered.length - visible.length} more)</button>}
+  </section>;
 }
 
 function ReportDetail({ api, captureService, navigationService, automaticCaptureService, discoverBusinessReviewSource, subscriberGrowthSource, watchToolbarClick, report, autoStart = false, onAutoStarted, onReport, onStartNew, onBackToClient = () => undefined, onAutomaticRunActive = () => undefined, onRequestDelete }: { onBackToClient?(): void; onAutomaticRunActive?(active: boolean): void; api: ApiClient; captureService: CaptureService; navigationService: KlaviyoNavigationService; automaticCaptureService: AutoCaptureService; discoverBusinessReviewSource(input: BusinessReviewDiscoveryRequest): Promise<BusinessReviewDiscoveryResult>; subscriberGrowthSource: SubscriberGrowthSourceHooks; watchToolbarClick: (callback: () => void) => () => void; report: ReportDraft; autoStart?: boolean; onAutoStarted?(): void; onReport(report: ReportDraft): void; onStartNew(): void; onRequestDelete(report: ReportDraft): void }) {
@@ -471,7 +482,7 @@ function ReportDetail({ api, captureService, navigationService, automaticCapture
   async function generatePdf() {
     if (clientSetupBlocker) { setActionError(clientSetupBlocker); return; }
     setBusy(true); setActionError(null); setConflict(false);
-    try { const result = await api.generatePdf(report.id, report.version, report.reportMonth); onReport(result.report); setPdfArtifact(result.artifact); setValidation(result.report.validation); }
+    try { const result = await api.generatePdf(report.id, report.version, reportPeriodExpectation(report)); onReport(result.report); setPdfArtifact(result.artifact); setValidation(result.report.validation); }
     catch (caught) {
       if (caught instanceof ApiError && caught.code === "REPORT_VERSION_CONFLICT") setConflict(true);
       else if (caught instanceof ApiError && caught.code === "REPORT_MONTH_MISMATCH") setActionError(`REPORT_MONTH_MISMATCH: ${caught.message}`);
@@ -487,7 +498,7 @@ function ReportDetail({ api, captureService, navigationService, automaticCapture
     if (clientSetupBlocker) { setAutoError(clientSetupBlocker); return; }
     setAutoGenerating(true); setAutoError(null); setFinalizeError(null); setActionError(null); setConflict(false);
     try {
-      const result = await api.autoGenerateFinalReport(report.id, report.version, report.reportMonth);
+      const result = await api.autoGenerateFinalReport(report.id, report.version, reportPeriodExpectation(report));
       onReport(result.report); setValidation(result.report.validation); setPdfArtifact(result.artifact);
     } catch (caught) {
       if (caught instanceof ApiError && caught.code === "REPORT_VERSION_CONFLICT") setConflict(true);
@@ -743,7 +754,7 @@ function ReportDetail({ api, captureService, navigationService, automaticCapture
   }
 
   // The parent label of every report sub-screen ("← November 2026").
-  const monthLabel = formatReportMonth(report.reportMonth);
+  const monthLabel = formatReportPeriodTitle(report);
   if (localAutomaticAcceptanceActive) return <LocalAutomaticAcceptanceRun api={api} report={report} targets={automaticRunTargets ?? targets} plan={localAutomaticRunMode === "resume" ? resumePlan ?? resumeQueue : automaticItems} mode={localAutomaticRunMode} allSections={automaticItems} service={automaticCaptureService} diagnostics={localImportedReviewEnabled() && typeof api.startLocalAutomaticCaptureRun === "function"} closeOnSuccess backLabel={monthLabel} onRunningChange={onAutomaticRunActive} onPersisted={(updated) => { onReport(updated); setValidation(updated.validation); }} onClose={(updated) => { if (updated) onReport(updated); setLocalAutomaticAcceptanceActive(false); setAutomaticRunTargets(null); setResumePlan(null); }} />;
 
   if (importedReviewItem?.screenshotType) {
@@ -781,8 +792,8 @@ function ReportDetail({ api, captureService, navigationService, automaticCapture
   if (reviewOpen) return <CaptureReview backLabel={monthLabel} api={api} report={report} items={runner.required} completed={report.status === "ready_for_review"} busy={busy} completionError={actionError} onComplete={() => void completeCaptureReview()} onBack={() => setReviewOpen(false)} onRetake={(item) => { setReviewOpen(false); selectManualCapture(item); }} />;
 
   return <main>
-    <section className="card report-hero"><BackNavigation label={report.client.name} onBack={onBackToClient} /><p className="kicker">Monthly report</p><h1>{report.client.name}</h1><p className="report-month">{formatReportMonth(report.reportMonth)}</p>
-      <div className="period-preview"><span>Client<strong>{report.client.name}</strong></span><span>Report Month<strong>{formatReportMonth(report.reportMonth)}</strong></span><span>Reporting Period<strong>{formatCalendarRange(report.period.startDate, report.period.endDate)}</strong></span><span>Previous Comparison<strong>{formatCalendarRange(report.period.previousStartDate, report.period.previousEndDate)}</strong></span></div>
+    <section className="card report-hero"><BackNavigation label={report.client.name} onBack={onBackToClient} /><p className="kicker">{isWeeklyReport(report) ? "Weekly report" : "Monthly report"}</p><h1>{report.client.name}</h1><p className="report-month">{formatReportPeriodTitle(report)}</p>
+      <div className="period-preview"><span>Client<strong>{report.client.name}</strong></span><span>Report Type<strong>{reportTypeLabel(report)}</strong></span>{!isWeeklyReport(report) && <span>Report Month<strong>{formatReportMonth(report.reportMonth)}</strong></span>}<span>Reporting Period<strong>{formatCalendarRange(report.period.startDate, report.period.endDate)}</strong></span><span>{isWeeklyReport(report) ? "Previous Week" : "Previous Comparison"}<strong>{formatCalendarRange(report.period.previousStartDate, report.period.previousEndDate)}</strong></span></div>
       {clientSetupMissing && <div role="alert" className="notice error-notice" aria-label="Client setup incomplete"><strong>Client setup incomplete</strong><p>Missing:</p><ul>{clientSetupMissing.map((item) => <li key={item}>{item}</li>)}</ul><p className="support-copy">Automatic capture and final generation stay disabled until the client is READY.</p></div>}
       <p className="progress-copy">{automaticItems.length > 0 && !runner.isComplete ? `Automatic capture: ${automaticItems.filter(({ state }) => state === "approved" || state === "unapproved").length} / ${expectedAutomaticCount} sections captured` : `Final report readiness: ${runner.completed} / ${runner.required.length} required screenshots approved`}</p>
       {runner.isComplete ? <><section aria-label="Capture Review"><h2>Capture Review</h2><p>{report.status === "ready_for_review" || (report.status === "generated" && pdfArtifact) ? "✓ Completed" : "Review required"}</p></section>{report.status === "ready_for_review" || (report.status === "generated" && pdfArtifact) ? <div className="actions"><button onClick={() => setReviewOpen(true)}>View Review</button><button onClick={openPreview}>Preview Report</button></div> : <div className="actions"><button className="primary" disabled={busy || dataBlockers.length > 0 || Boolean(clientSetupBlocker)} onClick={() => void finalizeReport()}>Finish Final Report</button><button onClick={() => setReviewOpen(true)}>Review Report</button></div>}{automaticItems.length > 0 && <button className="secondary" onClick={() => void startAutomaticRunner()} disabled={readinessLoading || Boolean(clientSetupBlocker)}>Start Fresh Automatic Capture · {automaticItems.length} sections</button>}</> : <>{awaitingApproval && <section aria-label="Optional Human Review"><p className="support-copy">Human review is optional: the final report is generated automatically from the machine-validated captures.</p>
@@ -841,7 +852,7 @@ function ReportDeleteDialog({ report, confirmation, busy, error, onConfirmation,
   report: ReportDraft; confirmation: string; busy: boolean; error: string | null;
   onConfirmation(value: string): void; onCancel(): void; onDelete(): void;
 }) {
-  return <section role="dialog" aria-modal="true" aria-labelledby="delete-report-title" className="card delete-dialog"><h2 id="delete-report-title">Delete report?</h2><p><strong>{report.client.name}</strong><br />{formatReportMonth(report.reportMonth)}</p><p className="support-copy">This permanently deletes this monthly report and its stored screenshot assets.</p><label>Type DELETE to confirm<input aria-label="Type DELETE to confirm" value={confirmation} onChange={(event) => onConfirmation(event.target.value)} autoComplete="off" /></label>{error && <p role="alert" className="notice error-notice">{error}</p>}<div className="actions"><button disabled={busy} onClick={onCancel}>Cancel</button><button className="danger" disabled={busy || confirmation !== "DELETE"} onClick={onDelete}>{busy ? "Deleting…" : "Delete Report"}</button></div></section>;
+  return <section role="dialog" aria-modal="true" aria-labelledby="delete-report-title" className="card delete-dialog"><h2 id="delete-report-title">Delete report?</h2><p><strong>{report.client.name}</strong><br />{isWeeklyReport(report) ? `Weekly · ${formatReportPeriodTitle(report)}` : formatReportMonth(report.reportMonth)}</p><p className="support-copy">This permanently deletes this {isWeeklyReport(report) ? "weekly" : "monthly"} report and its stored screenshot assets.</p><label>Type DELETE to confirm<input aria-label="Type DELETE to confirm" value={confirmation} onChange={(event) => onConfirmation(event.target.value)} autoComplete="off" /></label>{error && <p role="alert" className="notice error-notice">{error}</p>}<div className="actions"><button disabled={busy} onClick={onCancel}>Cancel</button><button className="danger" disabled={busy || confirmation !== "DELETE"} onClick={onDelete}>{busy ? "Deleting…" : "Delete Report"}</button></div></section>;
 }
 
 function CaptureReview({ backLabel, api, report, items, completed, busy, completionError, onComplete, onBack, onRetake }: { backLabel: string; api: ApiClient; report: ReportDraft; items: ChecklistItem[]; completed: boolean; busy: boolean; completionError: string | null; onComplete(): void; onBack(): void; onRetake(item: ChecklistItem): void }) {
@@ -976,7 +987,7 @@ function FinalClientReport({ report, cover, approved, required, complete, automa
   // A retry only after a failed attempt; a successful automatic capture never needs a Generate click.
   const canRetryGenerate = !generated && !working && !blockedReason && (automatic.error !== null || report.status === "failed" || (reviewDone && !automaticPath));
   return <section className="card" aria-label="Final Client Report"><p className="kicker">FINAL CLIENT REPORT</p><h2>Final Client Report</h2>
-    <p className="support-copy">{report.client.name} · {formatReportMonth(report.reportMonth)} · {formatCalendarRange(report.period.startDate, report.period.endDate)}</p>
+    <p className="support-copy">{report.client.name} · {isWeeklyReport(report) ? "Weekly" : formatReportMonth(report.reportMonth)} · {formatCalendarRange(report.period.startDate, report.period.endDate)}</p>
     <div className="metadata">
       <span>Captured<strong>{automaticPath || automatic.captured ? `${automatic.captured}/${automatic.expected}` : `${approved} / ${required}`}</strong></span>
       <span>Automated validation<strong>{validationState}</strong></span>
@@ -997,7 +1008,7 @@ function FinalClientReport({ report, cover, approved, required, complete, automa
     <div className="actions" aria-label="Report files">
       {drive?.driveWebViewLink && <a className="button-link" href={drive.driveWebViewLink} target="_blank" rel="noopener noreferrer" title={drive.driveFileName ?? undefined}>Open Drive PDF</a>}
       {doc?.googleDocWebViewLink && <a className="button-link" href={doc.googleDocWebViewLink} target="_blank" rel="noopener noreferrer" title={doc.googleDocName ?? undefined}>{doc.googleDocStatus === "synced" ? "Open Editable Google Doc" : "Open Existing Google Doc"}</a>}
-      {folderId && <a className="button-link" href={`https://drive.google.com/drive/folders/${encodeURIComponent(folderId)}`} target="_blank" rel="noopener noreferrer">Open {formatReportMonth(report.reportMonth)} Folder</a>}
+      {folderId && <a className="button-link" href={`https://drive.google.com/drive/folders/${encodeURIComponent(folderId)}`} target="_blank" rel="noopener noreferrer">Open {isWeeklyReport(report) ? "Week" : formatReportMonth(report.reportMonth)} Folder</a>}
     </div>
     {doc?.googleDocCandidateId && <div role="status" className="notice error-notice" aria-label="Unverified Google Doc">
       <p>Existing Google Doc found but not verified as Tention-managed. It was not changed. Adopt it only if it is this report's Doc: its content will be replaced with this report and Tention will update it from now on.</p>
@@ -1043,7 +1054,7 @@ function ApproveAllReview({ backLabel, api, report, items, blockers, onConfirm, 
   const loaded = items.filter((item) => images[item.section]).length;
   const ready = loaded === items.length && Object.keys(failures).length === 0 && blockers.length === 0;
   return <main><section className="card report-hero"><BackNavigation label={backLabel} onBack={onBack} /><p className="kicker">Capture review</p><h1>Review & approve {items.length} captures</h1>
-      <p className="support-copy">{report.client.name} · {formatReportMonth(report.reportMonth)} · {formatCalendarRange(report.period.startDate, report.period.endDate)} compared to {formatCalendarRange(report.period.previousStartDate, report.period.previousEndDate)}</p>
+      <p className="support-copy">{report.client.name} · {isWeeklyReport(report) ? "Weekly" : formatReportMonth(report.reportMonth)} · {formatCalendarRange(report.period.startDate, report.period.endDate)} compared to {formatCalendarRange(report.period.previousStartDate, report.period.previousEndDate)}</p>
       <p className="support-copy">Check every screenshot below. Approving all {items.length} then creates the final PDF, the Google Drive PDF and the editable Google Doc automatically.</p></section>
     {blockers.length > 0 && <p role="alert" className="notice error-notice">Approval unavailable: {blockers.join(" ")}</p>}
     {Object.keys(failures).length > 0 && <p role="alert" className="notice error-notice">Not all captures could be verified, so nothing can be approved: {Object.entries(failures).map(([section, message]) => `${section}: ${message}`).join(" · ")}</p>}

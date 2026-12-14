@@ -1,13 +1,21 @@
 import { existsSync, readFileSync } from "node:fs";
 import type { ReportDraftRepository } from "@tention/report-domain";
-import type { ReportDraft, ReportGoogleDoc, ReportPdfArtifact, ReportPdfDriveDelivery } from "@tention/report-schema";
+import { reportTypeOf, type ReportDraft, type ReportGoogleDoc, type ReportPdfArtifact, type ReportPdfDriveDelivery } from "@tention/report-schema";
 
 /**
  * Google Drive delivery of a canonical PDF artifact: ROOT / <year> / <Month> / "<Client> - <Month> <year>.pdf".
  * Drive is an archive copy only. A failed delivery is recorded on the artifact and can be retried from the
  * already-generated PDF; it never touches the canonical artifact, the report, or Klaviyo capture.
  */
-export interface PdfDriveDeliveryInput { year: number; month: number; fileName: string; bytes: Buffer }
+export interface PdfDriveDeliveryInput {
+  year: number; month: number; fileName: string; bytes: Buffer;
+  /**
+   * Weekly reports only: the folders under ROOT (Weekly / <year> / <start> to <end> / <client>) and the Tention marker
+   * the PDF must carry. Monthly delivery passes neither and keeps ROOT / <year> / <Month> exactly as before.
+   */
+  folderPath?: readonly string[];
+  weekly?: { clientId: string; periodStart: string; periodEnd: string };
+}
 export interface PdfDriveDeliveryResult { fileId: string; folderId: string; webViewLink: string | null; action: "created" | "updated" }
 export interface PdfDriveDelivery { deliver(input: PdfDriveDeliveryInput): Promise<PdfDriveDeliveryResult> }
 
@@ -26,6 +34,9 @@ export interface GoogleDocSyncInput {
   clientId?: string;
   /** Explicit adoption of this exact existing Doc (same name, month folder and type), after a person chose it. */
   adoptDocId?: string | null;
+  /** Weekly reports only (see PdfDriveDeliveryInput). */
+  folderPath?: readonly string[];
+  weekly?: { periodStart: string; periodEnd: string };
 }
 export interface GoogleDocSyncResult { docId: string; folderId: string; webViewLink: string | null; version: string; modifiedTime: string | null; action: "created" | "updated"; managedBy: "created" | "record" | "marker" | "adopted" }
 
@@ -37,6 +48,13 @@ export interface GoogleDocSyncResult { docId: string; folderId: string; webViewL
 const MARKER_TOLERANCE_MS = 120_000;
 function tentionMarker(clientId: string, year: number, month: number, writtenAt: string): Record<string, string> {
   return { tentionManaged: "true", tentionClientId: clientId, tentionReportMonth: `${year}-${String(month).padStart(2, "0")}`, tentionWrittenAt: writtenAt };
+}
+/**
+ * Weekly marker: identifies the report by client + exact week. It deliberately has no tentionReportMonth, and the monthly
+ * marker has no tentionReportPeriod, so a weekly Doc or PDF can never be taken for a monthly one, or the reverse.
+ */
+function tentionWeeklyMarker(clientId: string, periodStart: string, periodEnd: string, writtenAt: string): Record<string, string> {
+  return { tentionManaged: "true", tentionClientId: clientId, tentionReportType: "weekly", tentionReportPeriod: `${periodStart}..${periodEnd}`, tentionWrittenAt: writtenAt };
 }
 export interface ReportGoogleDocSync { syncGoogleDoc(input: GoogleDocSyncInput): Promise<GoogleDocSyncResult> }
 
@@ -58,16 +76,46 @@ export function driveMonthFolderName(month: number): string {
   return new Intl.DateTimeFormat("en-US", { month: "long", timeZone: "UTC" }).format(new Date(Date.UTC(2000, month - 1, 1)));
 }
 
-/** Deterministic per client + report month, so a regenerated report replaces its Drive copy. */
-export function driveFileName(draft: Pick<ReportDraft, "client" | "reportMonth">): string {
+type NamedReport = Pick<ReportDraft, "client" | "reportMonth"> & Partial<Pick<ReportDraft, "reportType" | "period">>;
+
+/** Deterministic per client + report month (weekly: client + exact week), so a regenerated report replaces its Drive copy. */
+export function driveFileName(draft: NamedReport): string {
   return `${googleDocName(draft)}.pdf`;
 }
 
+/** Drive-safe client name: control characters and path separators removed, whitespace collapsed. */
+export function driveClientName(name: string): string {
+  return name.replace(/[\u0000-\u001f\u007f/\\]+/g, " ").replace(/\s+/g, " ").trim() || "Client";
+}
+
 /** The editable Doc shares the PDF's deterministic name, without the extension. */
-export function googleDocName(draft: Pick<ReportDraft, "client" | "reportMonth">): string {
+export function googleDocName(draft: NamedReport): string {
   // Drive accepts most characters; control characters and path separators are removed and whitespace collapsed.
-  const name = draft.client.name.replace(/[\u0000-\u001f\u007f/\\]+/g, " ").replace(/\s+/g, " ").trim() || "Client";
+  const name = driveClientName(draft.client.name);
+  if (reportTypeOf(draft) === "weekly") return `${name} - Weekly Report - ${weeklyFileLabel(requirePeriod(draft).startDate, requirePeriod(draft).endDate)}`;
   return `${name} - ${driveMonthFolderName(draft.reportMonth.month)} ${draft.reportMonth.year}`;
+}
+
+/** "Dec 7-13 2026"; across months "Nov 30-Dec 6 2026"; across years "Dec 28 2026-Jan 3 2027". */
+export function weeklyFileLabel(startDate: string, endDate: string): string {
+  const part = (iso: string) => ({ month: new Intl.DateTimeFormat("en-US", { month: "short", timeZone: "UTC" }).format(new Date(`${iso}T00:00:00Z`)), day: Number(iso.slice(8, 10)), year: iso.slice(0, 4) });
+  const from = part(startDate); const to = part(endDate);
+  if (from.year !== to.year) return `${from.month} ${from.day} ${from.year}-${to.month} ${to.day} ${to.year}`;
+  return from.month === to.month ? `${from.month} ${from.day}-${to.day} ${to.year}` : `${from.month} ${from.day}-${to.month} ${to.day} ${to.year}`;
+}
+
+/** "2026-12-07 to 2026-12-13": a clear, sortable date-range folder name (never "Week 49"). */
+export function weeklyPeriodFolderName(startDate: string, endDate: string): string { return `${startDate} to ${endDate}`; }
+
+/** ROOT / Weekly / <start year> / <start> to <end> / <client>. Monthly folders are never touched or moved. */
+export function weeklyDriveFolderPath(draft: Pick<ReportDraft, "client"> & Partial<Pick<ReportDraft, "period">>): string[] {
+  const period = requirePeriod(draft);
+  return [WEEKLY_ROOT_FOLDER, period.startDate.slice(0, 4), weeklyPeriodFolderName(period.startDate, period.endDate), driveClientName(draft.client.name)];
+}
+export const WEEKLY_ROOT_FOLDER = "Weekly";
+function requirePeriod(draft: Partial<Pick<ReportDraft, "period">>): ReportDraft["period"] {
+  if (!draft.period) throw new Error("A weekly report name needs its exact period.");
+  return draft.period;
 }
 
 function quote(value: string): string { return `'${value.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`; }
@@ -77,17 +125,27 @@ export class GoogleDrivePdfDelivery implements PdfDriveDelivery, ReportGoogleDoc
 
   async deliver(input: PdfDriveDeliveryInput): Promise<PdfDriveDeliveryResult> {
     const token = await this.accessToken();
-    const monthId = await this.monthFolder(token, input.year, input.month);
+    const monthId = input.folderPath ? await this.pathFolder(token, input.folderPath) : await this.monthFolder(token, input.year, input.month);
+    const folderLabel = input.folderPath ? `"${input.folderPath.join(" / ")}"` : `${driveMonthFolderName(input.month)}`;
+    const weeklyMarker = input.weekly ? tentionWeeklyMarker(input.weekly.clientId, input.weekly.periodStart, input.weekly.periodEnd, this.now().toISOString()) : null;
 
     const existing = await this.children(token, monthId, input.fileName, `mimeType = '${PDF}'`);
-    if (existing.length > 1) throw new DriveDeliveryError("DRIVE_DUPLICATE_FILES", `The ${driveMonthFolderName(input.month)} folder already holds ${existing.length} copies of "${input.fileName}"; resolve them in Drive before retrying.`);
+    if (existing.length > 1) throw new DriveDeliveryError("DRIVE_DUPLICATE_FILES", `The ${folderLabel} folder already holds ${existing.length} copies of "${input.fileName}"; resolve them in Drive before retrying.`);
     let fileId: string; let action: "created" | "updated";
     if (existing[0]) {
       fileId = existing[0].id; action = "updated";
+      if (weeklyMarker) {
+        // A weekly PDF is replaced only when Tention's own marker proves it is this client's PDF for this exact week.
+        const current = await this.request<{ appProperties?: Record<string, string>; webViewLink?: string }>(token, `${API}/files/${encodeURIComponent(fileId)}?${ALL_DRIVES}&fields=appProperties,webViewLink`);
+        const props = current.appProperties ?? {};
+        if (props.tentionManaged !== "true" || props.tentionClientId !== weeklyMarker.tentionClientId || props.tentionReportType !== "weekly" || props.tentionReportPeriod !== weeklyMarker.tentionReportPeriod) {
+          throw new DriveDeliveryError("DRIVE_FILE_NOT_TENTION_MANAGED", `Existing PDF "${input.fileName}" was not created by Tention for this client and week; it was not overwritten.`, { docId: fileId, webViewLink: current.webViewLink ?? null, folderId: monthId });
+        }
+      }
       await this.request(token, `${UPLOAD}/files/${encodeURIComponent(fileId)}?uploadType=media&${ALL_DRIVES}&fields=id`, { method: "PATCH", headers: { "content-type": PDF }, body: new Uint8Array(input.bytes) });
     } else {
       const boundary = `tention-${crypto.randomUUID()}`;
-      const metadata = JSON.stringify({ name: input.fileName, mimeType: PDF, parents: [monthId] });
+      const metadata = JSON.stringify({ name: input.fileName, mimeType: PDF, parents: [monthId], ...(weeklyMarker ? { appProperties: weeklyMarker } : {}) });
       const body = Buffer.concat([
         Buffer.from(`--${boundary}\r\ncontent-type: application/json; charset=UTF-8\r\n\r\n${metadata}\r\n--${boundary}\r\ncontent-type: ${PDF}\r\n\r\n`),
         input.bytes, Buffer.from(`\r\n--${boundary}--`),
@@ -108,9 +166,10 @@ export class GoogleDrivePdfDelivery implements PdfDriveDelivery, ReportGoogleDoc
 
   async syncGoogleDoc(input: GoogleDocSyncInput): Promise<GoogleDocSyncResult> {
     const token = await this.accessToken();
-    const monthId = await this.monthFolder(token, input.year, input.month);
+    const monthId = input.folderPath ? await this.pathFolder(token, input.folderPath) : await this.monthFolder(token, input.year, input.month);
+    const folderLabel = input.folderPath ? `"${input.folderPath.join(" / ")}"` : driveMonthFolderName(input.month);
     const existing = await this.children(token, monthId, input.name, `mimeType = '${GOOGLE_DOC}'`);
-    if (existing.length > 1) throw new DriveDeliveryError("GOOGLE_DOC_DUPLICATES", `The ${driveMonthFolderName(input.month)} folder already holds ${existing.length} Docs named "${input.name}"; resolve them in Drive before retrying.`);
+    if (existing.length > 1) throw new DriveDeliveryError("GOOGLE_DOC_DUPLICATES", `The ${folderLabel} folder already holds ${existing.length} Docs named "${input.name}"; resolve them in Drive before retrying.`);
     const boundary = `tention-${crypto.randomUUID()}`;
     const multipart = (metadata: object) => new Uint8Array(Buffer.concat([
       Buffer.from(`--${boundary}\r\ncontent-type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}\r\n--${boundary}\r\ncontent-type: text/html; charset=UTF-8\r\n\r\n`),
@@ -118,7 +177,7 @@ export class GoogleDrivePdfDelivery implements PdfDriveDelivery, ReportGoogleDoc
     ]));
     const headers = { "content-type": `multipart/related; boundary=${boundary}` };
     let docId: string; let action: "created" | "updated"; let managedBy: GoogleDocSyncResult["managedBy"];
-    const marker = input.clientId ? tentionMarker(input.clientId, input.year, input.month, this.now().toISOString()) : null;
+    const marker = input.clientId ? (input.weekly ? tentionWeeklyMarker(input.clientId, input.weekly.periodStart, input.weekly.periodEnd, this.now().toISOString()) : tentionMarker(input.clientId, input.year, input.month, this.now().toISOString())) : null;
     if (existing[0]) {
       docId = existing[0].id;
       const current = await this.request<{ name?: string; mimeType?: string; parents?: string[]; version?: string; modifiedTime?: string; webViewLink?: string; appProperties?: Record<string, string> }>(token,
@@ -126,11 +185,13 @@ export class GoogleDrivePdfDelivery implements PdfDriveDelivery, ReportGoogleDoc
       const found = { docId, webViewLink: current.webViewLink ?? null, folderId: monthId };
       const byRecord = input.expected?.docId === docId;
       const props = current.appProperties ?? {};
-      const byMarker = Boolean(input.clientId) && props.tentionManaged === "true" && props.tentionClientId === input.clientId && props.tentionReportMonth === marker?.tentionReportMonth;
+      const byMarker = Boolean(input.clientId) && props.tentionManaged === "true" && props.tentionClientId === input.clientId && (input.weekly
+        ? props.tentionReportType === "weekly" && props.tentionReportPeriod === marker?.tentionReportPeriod
+        : props.tentionReportMonth === marker?.tentionReportMonth && props.tentionReportType === undefined);
       const adopting = Boolean(input.adoptDocId) && input.adoptDocId === docId;
-      if (input.adoptDocId && !adopting) throw new DriveDeliveryError("GOOGLE_DOC_ADOPTION_REFUSED", `The Doc chosen for adoption is not the one named "${input.name}" in the ${driveMonthFolderName(input.month)} folder; nothing was changed.`, found);
+      if (input.adoptDocId && !adopting) throw new DriveDeliveryError("GOOGLE_DOC_ADOPTION_REFUSED", `The Doc chosen for adoption is not the one named "${input.name}" in the ${folderLabel} folder; nothing was changed.`, found);
       if (adopting && (current.name !== input.name || current.mimeType !== GOOGLE_DOC || !current.parents?.includes(monthId))) {
-        throw new DriveDeliveryError("GOOGLE_DOC_ADOPTION_REFUSED", `Only the native Google Doc named "${input.name}" in the ${driveMonthFolderName(input.month)} folder can be adopted; nothing was changed.`, found);
+        throw new DriveDeliveryError("GOOGLE_DOC_ADOPTION_REFUSED", `Only the native Google Doc named "${input.name}" in the ${folderLabel} folder can be adopted; nothing was changed.`, found);
       }
       if (!input.force && !adopting) {
         if (!byRecord && !byMarker) throw new DriveDeliveryError("GOOGLE_DOC_NOT_TENTION_MANAGED", `Existing Google Doc "${input.name}" found but not verified as Tention-managed; it was not overwritten.`, found);
@@ -156,7 +217,9 @@ export class GoogleDrivePdfDelivery implements PdfDriveDelivery, ReportGoogleDoc
     const doc = await this.request<{ name: string; mimeType: string; parents?: string[]; version?: string; modifiedTime?: string; webViewLink?: string; capabilities?: { canEdit?: boolean }; appProperties?: Record<string, string> }>(token,
       `${API}/files/${encodeURIComponent(docId)}?${ALL_DRIVES}&fields=name,mimeType,parents,version,modifiedTime,webViewLink,capabilities(canEdit),appProperties`);
     const copies = await this.children(token, monthId, input.name, `mimeType = '${GOOGLE_DOC}'`);
-    const markerStored = !marker || (doc.appProperties?.tentionManaged === "true" && doc.appProperties.tentionClientId === marker.tentionClientId && doc.appProperties.tentionReportMonth === marker.tentionReportMonth);
+    const markerStored = !marker || (doc.appProperties?.tentionManaged === "true" && doc.appProperties.tentionClientId === marker.tentionClientId && (input.weekly
+      ? doc.appProperties.tentionReportPeriod === marker.tentionReportPeriod && doc.appProperties.tentionReportType === "weekly"
+      : doc.appProperties.tentionReportMonth === marker.tentionReportMonth));
     if (doc.name !== input.name || doc.mimeType !== GOOGLE_DOC || !doc.parents?.includes(monthId) || !doc.capabilities?.canEdit || !doc.version || copies.length !== 1 || !markerStored) {
       throw new DriveDeliveryError("GOOGLE_DOC_UNVERIFIED", "The Google Doc could not be verified after writing it.");
     }
@@ -170,6 +233,17 @@ export class GoogleDrivePdfDelivery implements PdfDriveDelivery, ReportGoogleDoc
     if (root.mimeType !== FOLDER || !root.capabilities?.canAddChildren) throw new DriveDeliveryError("DRIVE_ROOT_NOT_WRITABLE", "The configured Google Drive root folder is not a writable folder.");
     const yearId = await this.ensureFolder(token, this.config.rootFolderId, String(year));
     return this.ensureFolder(token, yearId, driveMonthFolderName(month));
+  }
+
+  /** ROOT / each named folder in turn, found or created deterministically (weekly reports). */
+  private async pathFolder(token: string, path: readonly string[]): Promise<string> {
+    if (!path.length || path.some((name) => !name.trim())) throw new DriveDeliveryError("DRIVE_FOLDER_PATH_INVALID", "The Drive folder path is empty.");
+    const root = await this.request<{ mimeType?: string; capabilities?: { canAddChildren?: boolean } }>(token,
+      `${API}/files/${encodeURIComponent(this.config.rootFolderId)}?${ALL_DRIVES}&fields=mimeType,capabilities(canAddChildren)`);
+    if (root.mimeType !== FOLDER || !root.capabilities?.canAddChildren) throw new DriveDeliveryError("DRIVE_ROOT_NOT_WRITABLE", "The configured Google Drive root folder is not a writable folder.");
+    let parent = this.config.rootFolderId;
+    for (const name of path) parent = await this.ensureFolder(token, parent, name);
+    return parent;
   }
 
   private async ensureFolder(token: string, parentId: string, name: string): Promise<string> {
@@ -232,7 +306,9 @@ export async function deliverArtifactToDrive(
   const attemptedAt = now().toISOString();
   let record: ReportPdfDriveDelivery;
   try {
-    const result = await delivery.deliver({ year: draft.reportMonth.year, month: draft.reportMonth.month, fileName, bytes });
+    const result = await delivery.deliver(reportTypeOf(draft) === "weekly"
+      ? { year: draft.reportMonth.year, month: draft.reportMonth.month, fileName, bytes, folderPath: weeklyDriveFolderPath(draft), weekly: { clientId: draft.client.id, periodStart: draft.period.startDate, periodEnd: draft.period.endDate } }
+      : { year: draft.reportMonth.year, month: draft.reportMonth.month, fileName, bytes });
     record = { driveUploadStatus: "uploaded", driveFileName: fileName, driveFileId: result.fileId, driveFolderId: result.folderId, driveWebViewLink: result.webViewLink, driveUploadedAt: now().toISOString(), driveUploadAction: result.action, driveErrorCode: null, driveAttemptedAt: attemptedAt };
   } catch (error) {
     const code = error instanceof DriveDeliveryError ? error.code : "DRIVE_UPLOAD_FAILED";
@@ -258,7 +334,8 @@ export async function syncArtifactGoogleDoc(
     .sort((left, right) => right.googleDocUpdatedAt!.localeCompare(left.googleDocUpdatedAt!))[0];
   let record: ReportGoogleDoc;
   try {
-    const result = await sync.syncGoogleDoc({ year: draft.reportMonth.year, month: draft.reportMonth.month, name, html, expected: previous ? { docId: previous.googleDocId!, version: previous.googleDocVersion!, modifiedTime: previous.googleDocModifiedTime ?? null, writtenAt: previous.googleDocUpdatedAt } : null, force, clientId: draft.client.id, adoptDocId });
+    const result = await sync.syncGoogleDoc({ year: draft.reportMonth.year, month: draft.reportMonth.month, name, html, expected: previous ? { docId: previous.googleDocId!, version: previous.googleDocVersion!, modifiedTime: previous.googleDocModifiedTime ?? null, writtenAt: previous.googleDocUpdatedAt } : null, force, clientId: draft.client.id, adoptDocId,
+      ...(reportTypeOf(draft) === "weekly" ? { folderPath: weeklyDriveFolderPath(draft), weekly: { periodStart: draft.period.startDate, periodEnd: draft.period.endDate } } : {}) });
     record = { googleDocStatus: "synced", googleDocName: name, googleDocId: result.docId, googleDocFolderId: result.folderId, googleDocWebViewLink: result.webViewLink, googleDocUpdatedAt: now().toISOString(), googleDocVersion: result.version, googleDocModifiedTime: result.modifiedTime, googleDocManagedBy: result.managedBy, googleDocCandidateId: null, googleDocCandidateWebViewLink: null, googleDocAction: result.action, googleDocErrorCode: null, googleDocAttemptedAt: attemptedAt };
   } catch (error) {
     const code = error instanceof DriveDeliveryError ? error.code : "GOOGLE_DOC_FAILED";

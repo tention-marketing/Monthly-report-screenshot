@@ -11,7 +11,7 @@ export interface ChecklistItem {
   state: "missing" | "unapproved" | "approved" | "stale" | "not_required" | "disabled";
 }
 
-const labels: Record<ReportSectionKey, string> = {
+const baseLabels: Record<ReportSectionKey, string> = {
   executive_summary: "Executive Summary", top_campaigns: "Top 5 Campaigns", top_flows: "Top 5 Flows",
   month_comparison: "Month Comparison", campaign_performance: "Campaign Performance",
   flow_performance: "Flow Performance", signup_form: "Signup Form Performance", welcome_flow: "Welcome Flow Performance",
@@ -19,6 +19,8 @@ const labels: Record<ReportSectionKey, string> = {
   flow_metrics: "Flow Metrics", list_growth: "Historical List Growth", analysis: "Analysis", next_month_plan: "Next Month Plan",
   email_subscriber_growth: "Subscriber Growth",
 };
+/** Weekly wording for the same sections: the comparison is with the previous seven days, not the previous month. */
+const weeklyLabels: Partial<Record<ReportSectionKey, string>> = { month_comparison: "Previous Week Comparison", top_campaigns: "Top Campaigns", top_flows: "Top Flows" };
 const screenshotBySection = Object.fromEntries(
   Object.entries(screenshotSectionMapping).map(([type, section]) => [section, type]),
 ) as Partial<Record<ReportSectionKey, ScreenshotType>>;
@@ -27,6 +29,7 @@ export function buildReportChecklist(report: ReportDraft): ChecklistItem[] {
   return reportSectionKeySchema.options
     .filter((section) => section !== "list_growth" && report.sections[section] !== undefined)
     .map((section) => {
+      const labels = report.reportType === "weekly" ? { ...baseLabels, ...weeklyLabels } : baseLabels;
       const captureSpec = REPORT_CAPTURE_SPEC_V1.find((spec) => spec.key === section);
       const requirement = captureSpec?.automationStatus === "auto" ? "required" : report.sections[section]!;
       const screenshotType = screenshotBySection[section] ?? null;

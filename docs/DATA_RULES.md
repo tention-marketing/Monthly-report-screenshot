@@ -1,5 +1,8 @@
 # Data Rules
 
+> Weekly reports (seven days from any start date, compared with the previous seven days) are specified in
+> `WEEKLY_REPORTS.md`. The rules below are the monthly rules and are unchanged.
+
 These rules govern all report data. Unresolved financial meanings are listed in `OPEN_DECISIONS.md` and must not be guessed.
 
 ## Complete calendar months

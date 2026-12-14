@@ -1,6 +1,6 @@
 import { Pool } from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { applyReportEvent, createReportDraft, emptyClientReportTargets, upsertScreenshotMetadata, type ReportEvent } from "@tention/report-domain";
+import { applyReportEvent, createReportDraft, createWeeklyReportDraft, emptyClientReportTargets, upsertScreenshotMetadata, type ReportEvent } from "@tention/report-domain";
 import { createScreenshotSourceProof, type ReportDraft } from "@tention/report-schema";
 import { runMigrations } from "./migrate.js";
 import { PostgresReportDraftRepository } from "./postgres-report-draft-repository.js";
@@ -26,7 +26,7 @@ suite("PostgresReportDraftRepository with real PostgreSQL", () => {
   beforeAll(async () => {
     pool = new Pool({ connectionString: testUrl });
     await pool.query("DROP TABLE IF EXISTS report_pdf_artifacts, report_lifecycle_events, client_report_targets, report_drafts, schema_migrations CASCADE");
-    expect(await runMigrations(pool)).toEqual(["001_report_drafts.sql", "002_report_lifecycle_events.sql", "003_report_pdf_artifacts.sql", "004_client_report_targets.sql", "005_report_pdf_artifact_drive_delivery.sql", "006_report_pdf_artifact_google_doc.sql", "007_report_status_auto_validated.sql", "008_client_onboarding.sql"]);
+    expect(await runMigrations(pool)).toEqual(["001_report_drafts.sql", "002_report_lifecycle_events.sql", "003_report_pdf_artifacts.sql", "004_client_report_targets.sql", "005_report_pdf_artifact_drive_delivery.sql", "006_report_pdf_artifact_google_doc.sql", "007_report_status_auto_validated.sql", "008_client_onboarding.sql", "009_report_type_weekly.sql"]);
     expect(await runMigrations(pool)).toEqual([]);
   });
   beforeEach(async () => {
@@ -191,5 +191,45 @@ suite("PostgresReportDraftRepository with real PostgreSQL", () => {
     expect(saved).toMatchObject({ clientId: "client-1", primaryEmailList: { id: "list-1" }, createdAt: now.toISOString(), updatedAt: now.toISOString() });
     expect(await new PostgresClientReportTargetsRepository(pool).get("client-1")).toEqual(saved);
     expect(await targetRepository.get("client-2")).toEqual(emptyClientReportTargets("client-2"));
+  });
+
+  describe("weekly reports (migration 009)", () => {
+    const weeklyNow = new Date("2026-12-14T15:00:00Z");
+    const week = (start = "2026-12-07", clientId = "client-1", id?: string) => createWeeklyReportDraft({ client: { id: clientId, name: "Orion", timezone: "America/New_York", currency: "USD" }, periodStart: start, sections: { executive_summary: "optional" } }, { now: weeklyNow, ...(id ? { id } : {}) });
+
+    it("round-trips a weekly report with its type and exact period, and monthly rows without any type key", async () => {
+      const stored = await repository.create(week());
+      expect(await new PostgresReportDraftRepository(pool).getById(stored.id)).toEqual(stored);
+      expect(stored).toMatchObject({ reportType: "weekly", reportMonth: { year: 2026, month: 12 }, period: { startDate: "2026-12-07", endDate: "2026-12-13", previousStartDate: "2026-11-30", previousEndDate: "2026-12-06" } });
+      const monthly = await repository.create(draft());
+      expect("reportType" in (await repository.getById(monthly.id))!).toBe(false);
+      expect((await pool.query("SELECT report_type FROM report_drafts WHERE id = $1", [monthly.id])).rows[0]).toEqual({ report_type: "monthly" });
+    });
+
+    it("enforces one report per client + exact week, separately from monthly identity", async () => {
+      await repository.create(week());
+      await expect(repository.create(week("2026-12-07", "client-1", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"))).rejects.toMatchObject({ code: "REPORT_DRAFT_ALREADY_EXISTS" });
+      await repository.create(week("2026-12-01", "client-1", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"));
+      await repository.create(week("2026-12-07", "client-2", "cccccccc-cccc-4ccc-8ccc-cccccccccccc"));
+      // A monthly December report for the same client is not blocked by its December weeks, and vice versa.
+      await repository.create(createReportDraft({ client: { id: "client-1", name: "Orion", timezone: "America/New_York", currency: "USD" }, reportMonth: { year: 2026, month: 11 }, sections: {} }, { now: weeklyNow, id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd" }));
+      await repository.create(week("2026-11-01", "client-1", "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"));
+      expect((await repository.list()).length).toBe(5);
+    });
+
+    it("rejects at the database a weekly row that is not exactly seven days with the previous seven days", async () => {
+      const bad = { ...week(), period: { startDate: "2026-12-07", endDate: "2026-12-14", previousStartDate: "2026-11-30", previousEndDate: "2026-12-06" } };
+      await expect(repository.create(bad)).rejects.toBeTruthy();
+      expect(await repository.list()).toEqual([]);
+    });
+
+    it("never lets a save change a weekly report's type or week", async () => {
+      const stored = await repository.create(week());
+      const moved = { ...stored, period: { startDate: "2026-12-01", endDate: "2026-12-07", previousStartDate: "2026-11-24", previousEndDate: "2026-11-30" }, version: stored.version + 1 };
+      await expect(repository.save(moved, stored.version)).rejects.toMatchObject({ code: "PERSISTENCE_DATA_INVALID" });
+      const retyped = { ...stored, reportType: undefined, version: stored.version + 1 };
+      await expect(repository.save(retyped, stored.version)).rejects.toMatchObject({ code: "PERSISTENCE_DATA_INVALID" });
+      expect(await repository.getById(stored.id)).toEqual(stored);
+    });
   });
 });

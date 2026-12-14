@@ -23,6 +23,26 @@ export const reportPeriodSchema = z.object({
 });
 export type ReportPeriod = z.infer<typeof reportPeriodSchema>;
 
+/**
+ * Monthly (a complete calendar month) or weekly (exactly seven calendar days from any start date). A report without a
+ * stored type is monthly: every report created before weekly reporting existed keeps parsing, and serializing, exactly
+ * as before.
+ */
+export const reportTypeSchema = z.enum(["monthly", "weekly"]);
+export type ReportType = z.infer<typeof reportTypeSchema>;
+export function reportTypeOf(report: { reportType?: ReportType | null | undefined }): ReportType {
+  return report.reportType ?? "monthly";
+}
+/** The exact dates a weekly capture was made for. Monthly captures never carry it. */
+export const capturedReportPeriodSchema = z.object({ startDate: isoDateSchema, endDate: isoDateSchema }).strict();
+export type CapturedReportPeriod = z.infer<typeof capturedReportPeriodSchema>;
+
+/** "Dec 7 – Dec 13, 2026"; a week crossing a year names both years: "Dec 28, 2026 – Jan 3, 2027". */
+export function formatWeeklyPeriodLabel(startDate: string, endDate: string): string {
+  const format = (iso: string, withYear: boolean) => new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", ...(withYear ? { year: "numeric" } : {}), timeZone: "UTC" }).format(new Date(`${iso}T00:00:00Z`));
+  return startDate.slice(0, 4) === endDate.slice(0, 4) ? `${format(startDate, false)} – ${format(endDate, true)}` : `${format(startDate, true)} – ${format(endDate, true)}`;
+}
+
 /** The conversion metric a report was calculated with: display label plus the account-specific Klaviyo metric ID. */
 export const conversionMetricSnapshotSchema = z.object({
   label: z.string().trim().min(1),
@@ -543,6 +563,8 @@ export const screenshotRecordSchema = z.object({
   id: z.string().min(1),
   clientId: z.string().min(1),
   reportMonth: reportMonthSchema,
+  /** Weekly captures only: the exact report dates this capture was made for (must equal the weekly report's period). */
+  reportPeriod: capturedReportPeriodSchema.optional(),
   type: screenshotTypeSchema,
   capturedAt: z.string().datetime({ offset: true }),
   sourceUrl: z.string().url().nullable(),
@@ -593,6 +615,12 @@ export type ReportValidationState = z.infer<typeof reportValidationStateSchema>;
 export const reportDraftSchema = z.object({
   id: z.string().uuid(),
   client: clientSummarySchema,
+  /** Absent means monthly. Set only on weekly reports, so monthly reports serialize exactly as before. */
+  reportType: reportTypeSchema.optional(),
+  /**
+   * Monthly: the report month (identity). Weekly: only the month the week starts in, a storage bucket that is never
+   * displayed and never identifies the report; a weekly report is identified by client + exact period dates.
+   */
   reportMonth: reportMonthSchema,
   period: reportPeriodSchema,
   status: reportStatusSchema,
@@ -821,13 +849,15 @@ export function verifyBusinessPerformance(evidence: BusinessPerformanceEvidence 
  * The cover for a report: values only from this report's own accepted Executive Summary capture (same client, same
  * report month, exact period proof), in the report's configured currency. Never from another capture, never OCR.
  */
-export function reportCover(report: Pick<ReportDraft, "client" | "reportMonth" | "period" | "screenshots">): CoverResult {
+export function reportCover(report: Pick<ReportDraft, "client" | "reportMonth" | "period" | "screenshots"> & Partial<Pick<ReportDraft, "reportType">>): CoverResult {
   const shots = report.screenshots.filter(({ type }) => type === "overview");
   const shot = shots.length === 1 ? shots[0]! : null;
   const source = (message: string): CoverResult => ({ ok: false, issues: [{ code: "COVER_SOURCE_NOT_VERIFIED", metric: null, message }] });
   if (!shot) return source(shots.length ? "More than one Executive Summary capture exists." : "The Executive Summary has not been captured.");
   if (shot.clientId !== report.client.id) return source("The Executive Summary capture belongs to another client.");
   if (shot.reportMonth.year !== report.reportMonth.year || shot.reportMonth.month !== report.reportMonth.month) return source("The Executive Summary capture belongs to another report month.");
+  const weekly = reportTypeOf(report) === "weekly";
+  if (weekly && (shot.reportPeriod?.startDate !== report.period.startDate || shot.reportPeriod?.endDate !== report.period.endDate)) return source("The Executive Summary capture belongs to another reporting week.");
   if (!isAcceptedCapture(shot) && shot.captureOrigin !== "live_acceptance_import") return source("The Executive Summary capture is neither approved nor a verified automatic capture.");
   const proof = shot.sourceProof;
   const exact = { startDate: report.period.startDate, endDate: report.period.endDate };
@@ -837,7 +867,8 @@ export function reportCover(report: Pick<ReportDraft, "client" | "reportMonth" |
   const verified = verifyBusinessPerformance(proof.businessPerformance, report.client.currency);
   if (!verified.ok) return verified;
   const currency = report.client.currency!;
-  const monthLabel = new Intl.DateTimeFormat("en-US", { month: "long", year: "numeric", timeZone: "UTC" }).format(new Date(Date.UTC(report.reportMonth.year, report.reportMonth.month - 1, 1)));
+  const monthLabel = weekly ? formatWeeklyPeriodLabel(report.period.startDate, report.period.endDate)
+    : new Intl.DateTimeFormat("en-US", { month: "long", year: "numeric", timeZone: "UTC" }).format(new Date(Date.UTC(report.reportMonth.year, report.reportMonth.month - 1, 1)));
   const metrics = Object.fromEntries(COVER_METRICS.map(({ key, label }) => [key, { ...verified.values[key], label, formatted: formatCoverMoney(verified.values[key].amount, currency) }])) as VerifiedCover["metrics"];
   return { ok: true, cover: { currency, reportMonthLabel: monthLabel, metrics, totalAttributedRevenue: verified.totalAttributedRevenue, smsAttributedRevenue: verified.smsAttributedRevenue, period: exact, capturedAt: shot.capturedAt, screenshotId: shot.id, sha256: shot.sha256 } };
 }

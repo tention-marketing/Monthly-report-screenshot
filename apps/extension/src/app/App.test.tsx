@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, type ApiClient } from "@tention/api-client";
 import { clientReportSnapshot, clientReportTargetsSchema, clientSetupBlockers, clientSetupStatus, createScreenshotSourceProof, REPORT_CAPTURE_SPEC_V1, type ClientReportTargets, type ReportDraft, type ScreenshotType } from "@tention/report-schema";
 import { deriveNewClientId } from "../lib/client-id.js";
+import { getWeeklyReportPeriodEnding } from "@tention/report-core";
 import { cleanTargetInput, targetInput } from "../features/clients/client-targets.js";
 import type { ClientSetupSources } from "./App.js";
 import type { CaptureService } from "../features/screenshot-capture/capture-service.js";
@@ -2324,6 +2325,140 @@ describe("client onboarding (phase 1) before monthly reports (phase 2)", () => {
       expect(api.createReportDraft).toHaveBeenCalledTimes(1);
       expect(api.deleteReportDraft).not.toHaveBeenCalled(); expect(api.deleteClientReport).not.toHaveBeenCalled();
       expect(close).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("Weekly reports beside monthly reports (same client configuration)", () => {
+    // ONBOARDING_NOW is Nov 6 2026, 07:00 in New York: the latest complete seven days are Oct 30 – Nov 5.
+    const weekly = (id: string, startDate: string, endDate: string, previousStartDate: string, previousEndDate: string, status: ReportDraft["status"] = "generated"): ReportDraft => ({
+      ...report, id, client: clientReportSnapshot(readySteven()), reportType: "weekly", reportMonth: { year: Number(startDate.slice(0, 4)), month: Number(startDate.slice(5, 7)) },
+      period: { startDate, endDate, previousStartDate, previousEndDate }, status,
+    });
+    const octoberMonthly = (): ReportDraft => ({ ...report, id: "e1111111-1111-4111-8111-111111111111", client: clientReportSnapshot(readySteven()), reportMonth: { year: 2026, month: 10 }, period: { startDate: "2026-10-01", endDate: "2026-10-31", previousStartDate: "2026-09-01", previousEndDate: "2026-09-30" }, status: "generated" });
+    function start(drafts: ReportDraft[] = []) {
+      const state = backend([readySteven(), club()], drafts);
+      const created: ReportDraft[] = [];
+      state.api.createReportDraft = vi.fn(async (request: Parameters<ApiClient["createReportDraft"]>[0]) => {
+        if (request.reportType !== "weekly") throw new Error("monthly path not under test here");
+        // Mirrors the API: the Week Ending alone resolves the seven days ending on it.
+        const derived = getWeeklyReportPeriodEnding(request.periodEnd);
+        if ([...drafts, ...created].some((draft) => draft.reportType === "weekly" && draft.period.endDate === derived.endDate)) throw new ApiError("REPORT_DRAFT_ALREADY_EXISTS", "duplicate", 409);
+        const value = weekly("e3333333-3333-4333-8333-333333333333", derived.startDate, derived.endDate, derived.previousStartDate, derived.previousEndDate, "draft");
+        created.push(value); return value;
+      }) as ApiClient["createReportDraft"];
+      state.api.listReportDrafts = vi.fn(async (filters?: { clientId?: string; reportType?: string; periodStart?: string }) => [...drafts, ...created].filter((draft) => (!filters?.clientId || draft.client.id === filters.clientId) && (!filters?.reportType || (draft.reportType ?? "monthly") === filters.reportType) && (!filters?.periodStart || draft.period.startDate === filters.periodStart))) as ApiClient["listReportDrafts"];
+      state.api.getReportDraft = vi.fn(async (id: string) => structuredClone([...drafts, ...created].find((draft) => draft.id === id)!)) as ApiClient["getReportDraft"];
+      const user = userEvent.setup(); renderOnboarding(state.api);
+      return { ...state, user };
+    }
+    const openStevenCreate = async (user: ReturnType<typeof userEvent.setup>) => {
+      await user.click(await screen.findByRole("button", { name: "Steven Dann READY" }));
+      await screen.findByRole("main", { name: "Client Detail" });
+      await user.click(screen.getByRole("button", { name: "Create New Report" }));
+      await screen.findByRole("group", { name: "Report Type" });
+    };
+
+    it("defaults to Monthly exactly as before; Weekly asks for one Week Ending and shows the derived week and previous week", async () => {
+      const { user } = start();
+      await openStevenCreate(user);
+      expect(screen.getByRole("radio", { name: "Monthly" })).toBeChecked();
+      expect(screen.getByLabelText("Report Month")).toHaveValue("2026-10");
+      expect(screen.queryByLabelText("Week Ending")).toBeNull();
+      await user.click(screen.getByRole("radio", { name: "Weekly" }));
+      expect(screen.getByRole("region", { name: "Create Weekly Report" })).toBeInTheDocument();
+      expect(screen.queryByLabelText("Report Month")).toBeNull();
+      // One date only: no Start Date and no End Date field.
+      expect(screen.queryByLabelText("Start Date")).toBeNull();
+      expect(screen.queryByLabelText("End Date")).toBeNull();
+      // Default and maximum = yesterday in the client's timezone (Nov 6, 07:00 in New York → Nov 5).
+      expect(screen.getByLabelText("Week Ending")).toHaveValue("2026-11-05");
+      expect(screen.getByLabelText("Week Ending")).toHaveAttribute("max", "2026-11-05");
+      const periods = screen.getByLabelText("Derived reporting periods");
+      expect(periods).toHaveTextContent("CurrentOct 30, 2026 – Nov 5, 2026");
+      expect(periods).toHaveTextContent("Previous WeekOct 23, 2026 – Oct 29, 2026");
+      // Older completed weeks stay available.
+      fireEvent.change(screen.getByLabelText("Week Ending"), { target: { value: "2026-10-26" } });
+      expect(periods).toHaveTextContent("CurrentOct 20, 2026 – Oct 26, 2026");
+      expect(periods).toHaveTextContent("Previous WeekOct 13, 2026 – Oct 19, 2026");
+    });
+
+    it.each([["the client's current, in-progress day", "2026-11-06"], ["a future date", "2026-11-12"]])("refuses %s as Week Ending", async (_label, value) => {
+      const { api, user } = start();
+      await openStevenCreate(user);
+      await user.click(screen.getByRole("radio", { name: "Weekly" }));
+      fireEvent.change(screen.getByLabelText("Week Ending"), { target: { value } });
+      expect(screen.getByRole("alert")).toHaveTextContent("Week Ending must be a completed day in the client's timezone (America/New_York). The latest you can choose is Nov 5, 2026.");
+      expect(screen.queryByLabelText("Derived reporting periods")).toBeNull();
+      expect(screen.getByRole("button", { name: "Create & Start Automatic Capture" })).toBeDisabled();
+      expect(api.createReportDraft).not.toHaveBeenCalled();
+    });
+
+    it("creates a weekly report with the client's saved setup, the exact dates, and weekly sections only", async () => {
+      const { api, user } = start();
+      await openStevenCreate(user);
+      await user.click(screen.getByRole("radio", { name: "Weekly" }));
+      fireEvent.change(screen.getByLabelText("Week Ending"), { target: { value: "2026-11-02" } });
+      await user.click(screen.getByRole("button", { name: "Create & Start Automatic Capture" }));
+      await waitFor(() => expect(api.createReportDraft).toHaveBeenCalledTimes(1));
+      const request = vi.mocked(api.createReportDraft).mock.calls[0]![0] as Extract<Parameters<ApiClient["createReportDraft"]>[0], { reportType: "weekly" }>;
+      expect(request).toEqual(expect.objectContaining({ client: { id: "steven-dann" }, reportType: "weekly", periodEnd: "2026-11-02" }));
+      expect(request).not.toHaveProperty("periodStart");
+      expect(request).not.toHaveProperty("reportMonth");
+      expect(Object.keys(request.sections)).not.toEqual(expect.arrayContaining(["signup_form"]));
+      expect(request.sections).toMatchObject({ executive_summary: "required", month_comparison: "required", deliverability: "required" });
+      // Automatic capture starts by itself for the new week and says which week it is capturing.
+      expect(await screen.findByRole("heading", { name: /Automatic capture (running|paused)/ })).toBeInTheDocument();
+      expect(screen.getByText("Weekly · Oct 27, 2026 – Nov 2, 2026 compared to Oct 20, 2026 – Oct 26, 2026", { selector: ".capture-period" })).toBeInTheDocument();
+    });
+
+    it("opens the existing weekly report instead of creating a duplicate", async () => {
+      const existing = weekly("e2222222-2222-4222-8222-222222222222", "2026-10-27", "2026-11-02", "2026-10-20", "2026-10-26");
+      const { api, user } = start([existing]);
+      await openStevenCreate(user);
+      await user.click(screen.getByRole("radio", { name: "Weekly" }));
+      fireEvent.change(screen.getByLabelText("Week Ending"), { target: { value: "2026-11-02" } });
+      await user.click(screen.getByRole("button", { name: "Create & Start Automatic Capture" }));
+      expect(await screen.findByText("A weekly report for Oct 27 – Nov 2, 2026 already exists for Steven Dann.")).toBeInTheDocument();
+      await waitFor(() => expect(api.listReportDrafts).toHaveBeenCalledWith({ clientId: "steven-dann", reportType: "weekly", periodStart: "2026-10-27", periodEnd: "2026-11-02" }));
+      await user.click(await screen.findByRole("button", { name: "Open existing report" }));
+      await waitFor(() => expect(api.getReportDraft).toHaveBeenCalledWith(existing.id));
+    });
+
+    it("lists weekly reports separately in the client's Reports, never filling a month row from a week's bucket", async () => {
+      // A weekly report that starts in September must not make "September 2026" look created.
+      const septemberWeek = weekly("e4444444-4444-4444-8444-444444444444", "2026-09-28", "2026-10-04", "2026-09-21", "2026-09-27");
+      const { user } = start([octoberMonthly(), septemberWeek]);
+      await user.click(await screen.findByRole("button", { name: "Steven Dann READY" }));
+      const list = await screen.findByRole("region", { name: "Reports" });
+      expect(within(within(list).getByText("September 2026").closest("li")!).getByText("Not created")).toBeInTheDocument();
+      expect(within(within(list).getByText("October 2026").closest("li")!).getByText("Generated")).toBeInTheDocument();
+      const weeklyList = within(list).getByRole("list", { name: "Weekly reports" });
+      expect(within(weeklyList).getByText("Sep 28 – Oct 4, 2026")).toBeInTheDocument();
+      expect(within(weeklyList).getByText("Weekly")).toBeInTheDocument();
+    });
+
+    it("labels Recent Reports by type and filters All / Monthly / Weekly", async () => {
+      const week = weekly("e5555555-5555-4555-8555-555555555555", "2026-10-27", "2026-11-02", "2026-10-20", "2026-10-26");
+      const { user } = start([octoberMonthly(), week]);
+      // Recent Reports loads once a report has been opened; open the weekly one and go back to Clients.
+      await user.click(await screen.findByRole("button", { name: "Steven Dann READY" }));
+      const list = await screen.findByRole("region", { name: "Reports" });
+      await user.click(within(within(list).getByRole("list", { name: "Weekly reports" })).getByRole("button", { name: "Open Report" }));
+      expect(await screen.findByText("Weekly report", { selector: ".kicker" })).toBeInTheDocument();
+      expect(screen.getByText("Report Type").closest("span")).toHaveTextContent("Weekly");
+      expect(screen.queryByText("Report Month")).toBeNull();
+      await user.click(screen.getByRole("button", { name: "Clients" }));
+      const recent = (await screen.findByRole("heading", { name: "Recent Reports" })).closest("section")!;
+      const rows = () => within(recent).queryAllByRole("listitem").map((item) => item.textContent ?? "");
+      await waitFor(() => expect(rows()).toHaveLength(2));
+      expect(rows().some((text) => text.startsWith("Weekly") && text.includes("Oct 27 – Nov 2, 2026"))).toBe(true);
+      expect(rows().some((text) => text.startsWith("Monthly") && text.includes("October 2026"))).toBe(true);
+      await user.click(within(recent).getByRole("button", { name: "Weekly" }));
+      expect(rows()).toHaveLength(1); expect(rows()[0]).toContain("Oct 27 – Nov 2, 2026");
+      await user.click(within(recent).getByRole("button", { name: "Monthly" }));
+      expect(rows()).toHaveLength(1); expect(rows()[0]).toContain("October 2026");
+      await user.click(within(recent).getByRole("button", { name: "All" }));
+      expect(rows()).toHaveLength(2);
     });
   });
 

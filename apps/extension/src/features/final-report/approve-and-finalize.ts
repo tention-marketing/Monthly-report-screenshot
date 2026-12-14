@@ -1,4 +1,4 @@
-import type { ApiClient } from "@tention/api-client";
+import { reportPeriodExpectation, type ApiClient } from "@tention/api-client";
 import type { ReportDraft, ReportPdfArtifact, ScreenshotType } from "@tention/report-schema";
 
 /**
@@ -45,6 +45,7 @@ export function approveAllBlockers(report: ReportDraft, types: readonly Screensh
     if (!shot || shot.approved) continue;
     if (shot.captureOrigin !== "live_acceptance_import" || !shot.sha256 || !shot.periodConfirmed || !shot.sourceProof) blockers.push(`${type} has no verified saved capture to approve.`);
     if (shot.clientId !== report.client.id || shot.reportMonth.year !== report.reportMonth.year || shot.reportMonth.month !== report.reportMonth.month) blockers.push(`${type} belongs to another client or month.`);
+    else if (report.reportType === "weekly" && (shot.reportPeriod?.startDate !== report.period.startDate || shot.reportPeriod?.endDate !== report.period.endDate)) blockers.push(`${type} belongs to another week.`);
   }
   if (dataBlockerCodes.length) blockers.push(`Data blockers: ${dataBlockerCodes.join(", ")}.`);
   if (report.status === "generating") blockers.push("A final report is already being generated.");
@@ -76,7 +77,7 @@ export async function approveAllAndFinalize(api: FinalizeApi, initial: ReportDra
   const automatic = report.status === "auto_validated" || report.status === "generated";
   if (!GENERATABLE.has(report.status) && !automatic) throw new FinalizeError("submitting", `The report is ${report.status}, not ready for final generation.`, report);
   onProgress({ stage: "generating", approved: total, total });
-  try { return automatic ? await api.autoGenerateFinalReport(report.id, report.version, report.reportMonth) : await api.generatePdf(report.id, report.version, report.reportMonth); }
+  try { return automatic ? await api.autoGenerateFinalReport(report.id, report.version, reportPeriodExpectation(report)) : await api.generatePdf(report.id, report.version, reportPeriodExpectation(report)); }
   catch (error) { throw new FinalizeError("generating", `Final PDF generation failed (${messageOf(error)}); approved screenshots are kept.`, report, error); }
 }
 

@@ -4,7 +4,7 @@ import {
   ReportPersistenceError, type ReportDraftRepository, type ReportEvent,
 } from "@tention/report-domain";
 import {
-  reportDraftSchema, reportLifecycleEventSchema, reportPdfArtifactSchema, type ReportDraft, type ReportLifecycleEvent, type ReportPdfArtifact, type ReportPdfDriveDelivery, reportPdfDriveDeliverySchema, type ReportGoogleDoc, reportGoogleDocSchema,
+  reportDraftSchema, reportLifecycleEventSchema, reportTypeOf, reportPdfArtifactSchema, type ReportDraft, type ReportLifecycleEvent, type ReportPdfArtifact, type ReportPdfDriveDelivery, reportPdfDriveDeliverySchema, type ReportGoogleDoc, reportGoogleDocSchema,
 } from "@tention/report-schema";
 
 // PostgreSQL DATE is a business calendar date, so never parse it through the machine timezone.
@@ -16,6 +16,8 @@ export interface DraftRow extends QueryResultRow {
   previous_period_start: string | Date; previous_period_end: string | Date; status: ReportDraft["status"];
   sections: unknown; screenshots: unknown; validation: unknown; version: number;
   created_at: string | Date; updated_at: string | Date;
+  /** Absent only before migration 009; every row since then is 'monthly' or 'weekly'. */
+  report_type?: "monthly" | "weekly";
   /** Report-time conversion metric + Klaviyo account; NULL on reports created before client onboarding. */
   client_setup_snapshot?: unknown;
 }
@@ -43,9 +45,9 @@ export class PostgresReportDraftRepository implements ReportDraftRepository {
           INSERT INTO report_drafts (
             id, client_id, client_name, client_timezone, client_currency, report_year, report_month,
             period_start, period_end, previous_period_start, previous_period_end, status, sections,
-            screenshots, validation, version, created_at, updated_at, client_setup_snapshot
+            screenshots, validation, version, created_at, updated_at, client_setup_snapshot, report_type
           ) VALUES (
-            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19
+            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20
           ) RETURNING *
         `, draftValues(parsed));
         const stored = parseDraftRow(requireRow(result.rows[0]));
@@ -58,7 +60,7 @@ export class PostgresReportDraftRepository implements ReportDraftRepository {
       } catch (error) {
         await client.query("ROLLBACK");
         if (isPgCode(error, "23505")) {
-          throw new ReportPersistenceError("REPORT_DRAFT_ALREADY_EXISTS", "A report draft already exists for this client and month.");
+          throw new ReportPersistenceError("REPORT_DRAFT_ALREADY_EXISTS", reportTypeOf(parsed) === "weekly" ? "A weekly report already exists for this client and week." : "A report draft already exists for this client and month.");
         }
         throw error;
       } finally { client.release(); }
@@ -260,12 +262,13 @@ async function updateDraft(db: Queryable, draft: ReportDraft, expectedVersion: n
       version = version + 1, updated_at = $13
     WHERE id = $1 AND version = $14
       AND client_id = $15 AND report_year = $16 AND report_month = $17 AND created_at = $18
+      AND report_type = $19 AND (report_type = 'monthly' OR (period_start = $5 AND period_end = $6))
     RETURNING *
   `, [
     draft.id, draft.client.name, draft.client.timezone, draft.client.currency,
     draft.period.startDate, draft.period.endDate, draft.period.previousStartDate, draft.period.previousEndDate,
     draft.status, JSON.stringify(draft.sections), JSON.stringify(draft.screenshots), JSON.stringify(draft.validation), draft.updatedAt, expectedVersion,
-    draft.client.id, draft.reportMonth.year, draft.reportMonth.month, draft.createdAt,
+    draft.client.id, draft.reportMonth.year, draft.reportMonth.month, draft.createdAt, reportTypeOf(draft),
   ]);
   if (result.rows[0]) return parseDraftRow(result.rows[0]);
   const current = await db.query<DraftRow>("SELECT * FROM report_drafts WHERE id = $1", [draft.id]);
@@ -302,12 +305,15 @@ function draftValues(draft: ReportDraft): unknown[] {
     draft.period.previousStartDate, draft.period.previousEndDate, draft.status, JSON.stringify(draft.sections),
     JSON.stringify(draft.screenshots), JSON.stringify(draft.validation), draft.version, draft.createdAt, draft.updatedAt,
     draft.client.conversionMetric || draft.client.klaviyoAccount ? JSON.stringify({ conversionMetric: draft.client.conversionMetric ?? null, klaviyoAccount: draft.client.klaviyoAccount ?? null }) : null,
+    reportTypeOf(draft),
   ];
 }
 
 export function parseDraftRow(row: DraftRow): ReportDraft {
   const result = reportDraftSchema.safeParse({
     id: row.id, client: { id: row.client_id, name: row.client_name, timezone: row.client_timezone, currency: row.client_currency?.trim() ?? null, ...clientSnapshot(row.client_setup_snapshot) },
+    // Monthly rows carry no reportType key, so they parse exactly as before weekly reports existed.
+    ...(row.report_type === "weekly" ? { reportType: "weekly" as const } : {}),
     reportMonth: { year: row.report_year, month: row.report_month },
     period: { startDate: calendarDate(row.period_start), endDate: calendarDate(row.period_end), previousStartDate: calendarDate(row.previous_period_start), previousEndDate: calendarDate(row.previous_period_end) },
     status: row.status, sections: row.sections, screenshots: row.screenshots, validation: row.validation,

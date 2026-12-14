@@ -12,7 +12,7 @@ Phase 1C stores report drafts and lifecycle history in PostgreSQL using paramete
 
 ## Immutable identity
 
-The report ID, client ID, report year/month, and creation timestamp cannot change after creation. PostgreSQL enforces one draft for each client ID and report year/month. Future generated-report revisions require a separate design.
+The report ID, client ID, report year/month, and creation timestamp cannot change after creation. PostgreSQL enforces one monthly draft for each client ID and report year/month. Since migration 009 a weekly draft (`report_type = 'weekly'`) is unique per client ID and exact `period_start`/`period_end`, and its type and week cannot change (see `WEEKLY_REPORTS.md`). Future generated-report revisions require a separate design.
 
 ## Optimistic locking
 

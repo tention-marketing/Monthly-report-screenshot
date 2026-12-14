@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, type ApiClient } from "@tention/api-client";
 import {
-  CLIENT_SETUP_ITEMS, isValidIanaTimeZone, klaviyoAccountDisplayName, KLAVIYO_SUBSCRIBER_GROWTH_URL, parseKlaviyoMetricUrl, parseProviderMetricId, parseSubscriberGrowthSourceUrl,
+  CLIENT_SETUP_ITEMS, formatWeeklyPeriodLabel, isValidIanaTimeZone, klaviyoAccountDisplayName, KLAVIYO_SUBSCRIBER_GROWTH_URL, parseKlaviyoMetricUrl, parseProviderMetricId, parseSubscriberGrowthSourceUrl,
   type ClientReportTargetsInput, type ClientSetupBlocker, type ClientSetupItemKey, type ClientSetupStatus, type ClientSetupSummary, type ReportDraft, type ReportMonth,
 } from "@tention/report-schema";
 import type { BusinessReviewDiscoveryRequest, BusinessReviewDiscoveryResult } from "../klaviyo-navigation/business-review-discovery.js";
 import type { ConversionMetricSourceResult, DeliverabilitySourceRequest, DeliverabilitySourceResult } from "../klaviyo-navigation/client-setup-sources.js";
 import type { SubscriberGrowthDiscoveryResult } from "../klaviyo-navigation/subscriber-growth-source-setup.js";
-import { DEFAULT_DRAFT_SECTION_CONFIGURATION } from "../create-report/defaults.js";
-import { formatCalendarRange, formatReportMonth, getCompletedMonthOptions, normalizeSelectedMonth, parseMonthValue, toMonthValue } from "../../lib/dates/month-options.js";
+import { DEFAULT_DRAFT_SECTION_CONFIGURATION, weeklySectionsFor } from "../create-report/defaults.js";
+import { formatCalendarRange, formatReportMonth, formatReportPeriodTitle, getCompletedMonthOptions, getWeekEndingBounds, isWeeklyReport, normalizeSelectedMonth, parseMonthValue, previewWeekEnding, toMonthValue } from "../../lib/dates/month-options.js";
 import { klaviyoAccountEvidence, type AccountIdentity } from "./account-evidence.js";
 import { ClientTargetEditor, cleanTargetInput, supportedCurrencies, supportedTimeZones, targetInput } from "./client-targets.js";
 import { BackNavigation } from "../navigation/BackNavigation.js";
@@ -553,7 +553,7 @@ function ClientDetail({ api, clientId, now, reportSync, onReportDeleted, onClien
     const report = pendingDelete;
     if (!report || deleting) return;
     setDeleting(true); setDeleteError(null);
-    const label = formatReportMonth(report.reportMonth);
+    const label = isWeeklyReport(report) ? `Weekly ${formatReportPeriodTitle(report)}` : formatReportMonth(report.reportMonth);
     try {
       const result = await api.deleteClientReport(clientId, report.id);
       setReports((current) => current.filter((item) => item.id !== report.id));
@@ -599,7 +599,10 @@ function ClientDetail({ api, clientId, now, reportSync, onReportDeleted, onClien
   const metricLabel = profile?.conversionMetric.label ?? "Placed Order";
   // The three most recent completed months, plus every month that has a report.
   const recentMonths = profile?.timezone ? getCompletedMonthOptions(now(), profile.timezone, 3).map(({ month }) => month) : [];
-  const months = [...new Map([...reports.map((report) => report.reportMonth), ...recentMonths].map((month) => [toMonthValue(month), month])).values()]
+  // A weekly report's stored month is only a bucket: it never fills a month row.
+  const monthlyReports = reports.filter((report) => !isWeeklyReport(report));
+  const weeklyReports = reports.filter(isWeeklyReport).sort((left, right) => right.period.startDate.localeCompare(left.period.startDate));
+  const months = [...new Map([...monthlyReports.map((report) => report.reportMonth), ...recentMonths].map((month) => [toMonthValue(month), month])).values()]
     .sort((left, right) => toMonthValue(right).localeCompare(toMonthValue(left)));
   const verified = (item: ClientSetupItemKey) => summary.blockers.some((blocker) => blocker.item === item) ? "Not verified" : "Verified";
   return <main aria-label="Client Detail">
@@ -634,14 +637,16 @@ function ClientDetail({ api, clientId, now, reportSync, onReportDeleted, onClien
     </section>
     <section className="card" aria-label="Reports"><h2>Reports</h2>
       {months.length === 0 ? <p className="empty">No reports yet.</p> : <ul className="recent-list">{months.map((month) => {
-        const report = reports.find((item) => toMonthValue(item.reportMonth) === toMonthValue(month));
+        const report = monthlyReports.find((item) => toMonthValue(item.reportMonth) === toMonthValue(month));
         return <li key={toMonthValue(month)}><div className="recent-report"><strong>{formatReportMonth(month)}</strong><span>{report ? reportStatusLabel(report.status) : "Not created"}</span></div>
           {report && <div className="recent-actions"><button onClick={() => onOpenReport(report.id)}>Open Report</button><button className="danger" aria-label={`Delete ${formatReportMonth(report.reportMonth)} report`} disabled={deleting} onClick={() => requestDelete(report)}>Delete Report</button></div>}</li>;
       })}</ul>}
+      {weeklyReports.length > 0 && <><h3 className="report-group-heading">Weekly</h3><ul className="recent-list" aria-label="Weekly reports">{weeklyReports.map((report) => <li key={report.id}><div className="recent-report"><span className="report-type-badge weekly">Weekly</span><strong>{formatReportPeriodTitle(report)}</strong><span>{reportStatusLabel(report.status)}</span></div>
+        <div className="recent-actions"><button onClick={() => onOpenReport(report.id)}>Open Report</button><button className="danger" aria-label={`Delete weekly ${formatReportPeriodTitle(report)} report`} disabled={deleting} onClick={() => requestDelete(report)}>Delete Report</button></div></li>)}</ul></>}
       {deleteNotice && <p role="status" className="notice success-notice">{deleteNotice}</p>}
       {deleteError && <p role="alert" className="notice error-notice">{deleteError}</p>}
       {pendingDelete && <div role="alertdialog" aria-modal="true" aria-labelledby="delete-report-title" className="notice error-notice delete-confirmation">
-        <strong id="delete-report-title">Delete {formatReportMonth(pendingDelete.reportMonth)} report?</strong>
+        <strong id="delete-report-title">Delete {isWeeklyReport(pendingDelete) ? `weekly ${formatReportPeriodTitle(pendingDelete)}` : formatReportMonth(pendingDelete.reportMonth)} report?</strong>
         <p>Client:<br /><strong>{summary.name}</strong></p>
         <p>This will remove this report and its stored report data.</p>
         <p>Client setup and other months' reports are not changed. Google Drive files are not deleted.</p>
@@ -659,7 +664,9 @@ function reportStatusLabel(status: ReportDraft["status"]): string {
 
 function CreateMonthlyReport({ api, clientId, parentLabel, now, onBack, onCreated, onOpenReport }: { api: ApiClient; clientId: string; parentLabel: string; now: () => Date; onBack(): void; onCreated(report: ReportDraft): void; onOpenReport(id: string): void }) {
   const [summary, setSummary] = useState<ClientSetupSummary | null>(null);
+  const [reportType, setReportType] = useState<"monthly" | "weekly">("monthly");
   const [reportMonth, setReportMonth] = useState<ReportMonth | null>(null);
+  const [weekEnding, setWeekEnding] = useState<string>("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [missing, setMissing] = useState<ClientSetupBlocker[]>([]);
@@ -668,38 +675,60 @@ function CreateMonthlyReport({ api, clientId, parentLabel, now, onBack, onCreate
   const timeZone = summary?.setup.profile?.timezone ?? null;
   const options = useMemo(() => timeZone ? getCompletedMonthOptions(now(), timeZone, 24) : [], [now, timeZone]);
   useEffect(() => { setReportMonth((selected) => normalizeSelectedMonth(selected, options)); }, [options]);
-  const period = reportMonth ? options.find(({ month }) => toMonthValue(month) === toMonthValue(reportMonth))?.period : null;
+  // Weekly is backward-looking: the user picks the Week Ending (last completed day in the CLIENT's timezone, never the
+  // browser's); the seven days ending on it and the seven days before are derived. Default and maximum: yesterday there.
+  const weekBounds = useMemo(() => timeZone ? getWeekEndingBounds(now(), timeZone) : null, [now, timeZone]);
+  useEffect(() => { if (weekBounds) setWeekEnding((selected) => selected || weekBounds.defaultWeekEnding); }, [weekBounds]);
+  const weekly = reportType === "weekly";
+  const weekPreview = weekly && timeZone && weekEnding ? previewWeekEnding(weekEnding, now(), timeZone) : null;
+  const period = weekly ? (weekPreview?.ok ? weekPreview.period : null) : reportMonth ? options.find(({ month }) => toMonthValue(month) === toMonthValue(reportMonth))?.period : null;
   if (!summary) return <section className="card"><BackNavigation label={parentLabel} onBack={onBack} />{error ? <p role="alert" className="field-error">{error}</p> : <p className="loading">Loading…</p>}</section>;
   const blockers = missing.length ? missing : summary.blockers;
   const ready = summary.status === "READY" && missing.length === 0;
+  const canCreate = weekly ? Boolean(weekPreview?.ok) : Boolean(reportMonth);
 
   async function create() {
-    if (!reportMonth || !summary) return;
+    if (!summary || !canCreate) return;
     setBusy(true); setError(null); setDuplicate(null);
+    const label = weekly && period ? formatWeeklyPeriodLabel(period.startDate, period.endDate) : reportMonth ? formatReportMonth(reportMonth) : "";
     try {
-      // The saved client setup is the whole definition: only the month is chosen here.
-      const sections = { ...DEFAULT_DRAFT_SECTION_CONFIGURATION, ...(summary.setup.profile?.sections ?? {}) };
-      onCreated(await api.createReportDraft({ client: { id: clientId }, reportMonth, sections }));
+      // The saved client setup is the whole definition: only the period is chosen here. Weekly and monthly reports use
+      // the same client configuration.
+      if (weekly && period) {
+        onCreated(await api.createReportDraft({ client: { id: clientId }, reportType: "weekly", periodEnd: period.endDate, sections: weeklySectionsFor(summary.setup.profile?.sections) }));
+      } else if (reportMonth) {
+        const sections = { ...DEFAULT_DRAFT_SECTION_CONFIGURATION, ...(summary.setup.profile?.sections ?? {}) };
+        onCreated(await api.createReportDraft({ client: { id: clientId }, reportMonth, sections }));
+      }
     } catch (caught) {
       if (caught instanceof ApiError && caught.code === "CLIENT_SETUP_INCOMPLETE") setMissing(((caught.details as { blockers?: ClientSetupBlocker[] } | undefined)?.blockers) ?? []);
       else if (caught instanceof ApiError && caught.code === "REPORT_DRAFT_ALREADY_EXISTS") {
-        setError(`A ${formatReportMonth(reportMonth)} report already exists for ${summary.name}.`);
-        setDuplicate((await api.listReportDrafts({ clientId, year: reportMonth.year, month: reportMonth.month }).catch(() => []))[0] ?? null);
+        setError(weekly ? `A weekly report for ${label} already exists for ${summary.name}.` : `A ${label} report already exists for ${summary.name}.`);
+        const filters = weekly && period ? { clientId, reportType: "weekly" as const, periodStart: period.startDate, periodEnd: period.endDate } : { clientId, year: reportMonth!.year, month: reportMonth!.month, reportType: "monthly" as const };
+        setDuplicate((await api.listReportDrafts(filters).catch(() => []))[0] ?? null);
       } else setError(caught instanceof ApiError ? caught.message : "The report could not be created.");
     } finally { setBusy(false); }
   }
 
-  return <section className="card" aria-label="Create Monthly Report">
+  return <section className="card" aria-label={weekly ? "Create Weekly Report" : "Create Monthly Report"}>
     <BackNavigation label={summary.name} onBack={onBack} />
-    <p className="kicker">Create monthly report</p>
+    <p className="kicker">{weekly ? "Create weekly report" : "Create monthly report"}</p>
     <div className="period-preview"><span>Client<strong>{summary.name}</strong></span></div>
-    <label>Report Month<select aria-label="Report Month" value={reportMonth ? toMonthValue(reportMonth) : ""} onChange={(event) => setReportMonth(parseMonthValue(event.target.value))} disabled={!options.length}>
+    <fieldset className="report-type-toggle" aria-label="Report Type"><legend>Report Type</legend>
+      {(["monthly", "weekly"] as const).map((type) => <label key={type} className={reportType === type ? "selected" : ""}><input type="radio" name="report-type" value={type} checked={reportType === type} onChange={() => { setReportType(type); setError(null); setDuplicate(null); }} />{type === "monthly" ? "Monthly" : "Weekly"}</label>)}
+    </fieldset>
+    {!weekly && <label>Report Month<select aria-label="Report Month" value={reportMonth ? toMonthValue(reportMonth) : ""} onChange={(event) => setReportMonth(parseMonthValue(event.target.value))} disabled={!options.length}>
       {options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-    </select></label>
-    {period && <div className="period-preview" aria-label="Derived reporting periods"><span>Current<strong>{formatCalendarRange(period.startDate, period.endDate)}</strong></span><span>Previous<strong>{formatCalendarRange(period.previousStartDate, period.previousEndDate)}</strong></span></div>}
+    </select></label>}
+    {weekly && <div className="week-fields">
+      <label>Week Ending<input type="date" aria-label="Week Ending" value={weekEnding} max={weekBounds?.latestWeekEnding} onChange={(event) => { setWeekEnding(event.target.value); setError(null); setDuplicate(null); }} /></label>
+      <p className="support-copy">The report covers the 7 days ending on this date. Only completed days in the client's timezone ({timeZone}) can be chosen.</p>
+      {weekPreview && !weekPreview.ok && <p role="alert" className="field-error">{weekPreview.message}</p>}
+    </div>}
+    {period && <div className="period-preview" aria-label="Derived reporting periods"><span>Current<strong>{formatCalendarRange(period.startDate, period.endDate)}</strong></span><span>{weekly ? "Previous Week" : "Previous"}<strong>{formatCalendarRange(period.previousStartDate, period.previousEndDate)}</strong></span></div>}
     {!ready && <div role="alert" className="notice error-notice"><strong>Client setup incomplete</strong><p>Missing:</p><ul>{blockers.map((blocker) => <li key={blocker.code}>{missingItemLabel(blocker, summary.setup.profile?.conversionMetric.label)}</li>)}</ul></div>}
     {error && <div role="alert" className="notice error-notice"><p>{error}</p>{duplicate && <button onClick={() => onOpenReport(duplicate.id)}>Open existing report</button>}</div>}
-    <button className="primary" disabled={!ready || busy || !reportMonth} onClick={() => void create()}>{busy ? "Creating…" : "Create & Start Automatic Capture"}</button>
+    <button className="primary" disabled={!ready || busy || !canCreate} onClick={() => void create()}>{busy ? "Creating…" : "Create & Start Automatic Capture"}</button>
   </section>;
 }
 

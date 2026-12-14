@@ -1,7 +1,7 @@
 import {
-  getCalendarDateInTimeZone, getPreviousMonth, getReportPeriod, isCompletedMonthAtInstant,
+  getCalendarDateInTimeZone, getMostRecentlyCompletedDay, getPreviousMonth, getReportPeriod, isCompletedMonthAtInstant, resolveWeekEnding,
 } from "@tention/report-core";
-import type { ReportMonth, ReportPeriod } from "@tention/report-schema";
+import { formatWeeklyPeriodLabel, type ReportDraft, type ReportMonth, type ReportPeriod } from "@tention/report-schema";
 
 export interface MonthOption { month: ReportMonth; value: string; label: string; period: ReportPeriod }
 
@@ -54,3 +54,31 @@ function calendarParts(value: string): Date {
   return new Date(Date.UTC(year!, month! - 1, day));
 }
 function sameMonth(left: ReportMonth, right: ReportMonth): boolean { return left.year === right.year && left.month === right.month; }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Report labels by type: a monthly report is named by its month, a weekly report by its exact week. A weekly report's
+// stored month is only a storage bucket and is never shown.
+// ---------------------------------------------------------------------------------------------------------------------
+type LabelledReport = Pick<ReportDraft, "reportMonth" | "period"> & Partial<Pick<ReportDraft, "reportType">>;
+export function isWeeklyReport(report: Partial<Pick<ReportDraft, "reportType">>): boolean { return report.reportType === "weekly"; }
+/** "November 2026" for a monthly report; "Dec 7 – Dec 13, 2026" for a weekly report. */
+export function formatReportPeriodTitle(report: LabelledReport): string {
+  return isWeeklyReport(report) ? formatWeeklyPeriodLabel(report.period.startDate, report.period.endDate) : formatReportMonth(report.reportMonth);
+}
+export function reportTypeLabel(report: Partial<Pick<ReportDraft, "reportType">>): "Monthly" | "Weekly" { return isWeeklyReport(report) ? "Weekly" : "Monthly"; }
+
+/** Weekly Week Ending bounds in the client's timezone: the latest selectable day (yesterday there) is also the default. */
+export function getWeekEndingBounds(now: Date, timeZone: string): { latestWeekEnding: string; defaultWeekEnding: string } {
+  const latestWeekEnding = getMostRecentlyCompletedDay(now, timeZone);
+  return { latestWeekEnding, defaultWeekEnding: latestWeekEnding };
+}
+/**
+ * The seven days ending on the chosen Week Ending (and the previous seven days), or why it cannot be reported: a future
+ * date or the client's current, still in-progress day is refused. "Today" is the client's, never the browser's.
+ */
+export function previewWeekEnding(weekEnding: string, now: Date, timeZone: string): { ok: true; period: ReportPeriod } | { ok: false; message: string } {
+  const resolved = resolveWeekEnding(weekEnding, now, timeZone);
+  if (resolved.ok) return { ok: true, period: resolved.period };
+  if (resolved.code === "WEEK_ENDING_NOT_COMPLETED" && resolved.latestWeekEnding) return { ok: false, message: `Week Ending must be a completed day in the client's timezone (${timeZone}). The latest you can choose is ${formatCalendarRange(resolved.latestWeekEnding, resolved.latestWeekEnding).split(" – ")[0]}.` };
+  return { ok: false, message: resolved.message };
+}
