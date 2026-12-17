@@ -163,3 +163,11 @@ details p { margin: 7px 0; }
 .segmented button.selected { color: #fff; background: #1e6148; }
 .report-group-heading { margin: 14px 0 6px; color: #555f59; font-size: 12px; letter-spacing: .1em; text-transform: uppercase; }
 .capture-period { margin: 2px 0 0; color: #5a3e8c; font-weight: 700; }
+/* Report history: inline two-click delete on the row being confirmed only. */
+.recent-actions button.danger-solid { border-color: #a62b21; color: #fff; background: #a62b21; }
+.recent-actions button:disabled { opacity: 0.6; }
+.recent-list li.confirming-delete { background: #fbefee; border-radius: 8px; }
+.inline-delete-confirmation { display: flex; flex-wrap: wrap; align-items: center; justify-content: end; gap: 8px; }
+.inline-delete-confirmation strong { color: #a62b21; font-size: 12px; }
+.report-options .inline-delete-confirmation { justify-content: start; margin-top: 8px; }
+.report-count { color: #555f59; font-size: 0.8em; font-weight: 600; }

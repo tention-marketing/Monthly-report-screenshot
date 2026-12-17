@@ -1,3 +1,4 @@
+import { ClientReportHistory } from "../report-history/ClientReportHistory.js";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, type ApiClient } from "@tention/api-client";
 import {
@@ -8,7 +9,7 @@ import type { BusinessReviewDiscoveryRequest, BusinessReviewDiscoveryResult } fr
 import type { ConversionMetricSourceResult, DeliverabilitySourceRequest, DeliverabilitySourceResult } from "../klaviyo-navigation/client-setup-sources.js";
 import type { SubscriberGrowthDiscoveryResult } from "../klaviyo-navigation/subscriber-growth-source-setup.js";
 import { DEFAULT_DRAFT_SECTION_CONFIGURATION, weeklySectionsFor } from "../create-report/defaults.js";
-import { formatCalendarRange, formatReportMonth, formatReportPeriodTitle, getCompletedMonthOptions, getWeekEndingBounds, isWeeklyReport, normalizeSelectedMonth, parseMonthValue, previewWeekEnding, toMonthValue } from "../../lib/dates/month-options.js";
+import { formatCalendarRange, formatReportMonth, getCompletedMonthOptions, getWeekEndingBounds, normalizeSelectedMonth, parseMonthValue, previewWeekEnding, toMonthValue } from "../../lib/dates/month-options.js";
 import { klaviyoAccountEvidence, type AccountIdentity } from "./account-evidence.js";
 import { ClientTargetEditor, cleanTargetInput, supportedCurrencies, supportedTimeZones, targetInput } from "./client-targets.js";
 import { BackNavigation } from "../navigation/BackNavigation.js";
@@ -515,17 +516,12 @@ function ClientSetup({ api, clientId, parentLabel, discovery, advancedOpen, onBa
   </main>;
 }
 
-function ClientDetail({ api, clientId, now, reportSync, onReportDeleted, onClientDeleted, onBack, onEdit, onAdvanced, onCreateReport, onOpenReport }: { api: ApiClient; clientId: string; now: () => Date; reportSync: ReportSync; onReportDeleted?: ((report: ReportDraft) => void) | undefined; onClientDeleted(deleted: DeletedClient): void; onBack(): void; onEdit(): void; onAdvanced(): void; onCreateReport(): void; onOpenReport(id: string): void }) {
+function ClientDetail({ api, clientId, reportSync, onReportDeleted, onClientDeleted, onBack, onEdit, onAdvanced, onCreateReport, onOpenReport }: { api: ApiClient; clientId: string; now: () => Date; reportSync: ReportSync; onReportDeleted?: ((report: ReportDraft) => void) | undefined; onClientDeleted(deleted: DeletedClient): void; onBack(): void; onEdit(): void; onAdvanced(): void; onCreateReport(): void; onOpenReport(id: string): void }) {
   const [summary, setSummary] = useState<ClientSetupSummary | null>(null);
   const [loadedReports, setReports] = useState<ReportDraft[]>([]);
   // A report removed anywhere in the panel never shows here, even before this page's refetch answers.
   const reports = loadedReports.filter((item) => !reportSync.removedIds.includes(item.id));
   const [error, setError] = useState<string | null>(null);
-  // Delete Report: one selected report, confirmed in a dialog first; the client and other months are never touched.
-  const [pendingDelete, setPendingDelete] = useState<ReportDraft | null>(null);
-  const [deleting, setDeleting] = useState(false);
-  const [deleteError, setDeleteError] = useState<string | null>(null);
-  const [deleteNotice, setDeleteNotice] = useState<string | null>(null);
   // Delete Client: the whole client and all its reports, confirmed in its own dialog; separate from Delete Report.
   const [confirmingClientDelete, setConfirmingClientDelete] = useState(false);
   const [deletingClient, setDeletingClient] = useState(false);
@@ -544,34 +540,13 @@ function ClientDetail({ api, clientId, now, reportSync, onReportDeleted, onClien
     void Promise.resolve().then(() => api.listReportDrafts({ clientId })).then((drafts) => { if (active && Array.isArray(drafts)) setReports(drafts); }).catch(() => undefined);
     return () => { active = false; };
   }, [api, clientId, reportSync.revision]);
-  const requestDelete = (report: ReportDraft) => {
-    setDeleteNotice(null); setConfirmingClientDelete(false);
-    if (report.status === "generating") { setPendingDelete(null); setDeleteError(DELETE_BLOCKED_GENERATING); return; }
-    setDeleteError(null); setPendingDelete(report);
-  };
-  const confirmDelete = async () => {
-    const report = pendingDelete;
-    if (!report || deleting) return;
-    setDeleting(true); setDeleteError(null);
-    const label = isWeeklyReport(report) ? `Weekly ${formatReportPeriodTitle(report)}` : formatReportMonth(report.reportMonth);
-    try {
-      const result = await api.deleteClientReport(clientId, report.id);
-      setReports((current) => current.filter((item) => item.id !== report.id));
-      setPendingDelete(null);
-      setDeleteNotice(`${label} report deleted.${result.driveFilesRetained ? " Drive files were not deleted." : ""}`);
-      // One reconciliation for the whole panel: Recent Reports and any open report drop it, and lists refetch.
-      onReportDeleted?.(report);
-      void Promise.resolve().then(() => api.listReportDrafts({ clientId })).then((drafts) => { if (Array.isArray(drafts)) setReports(drafts); }).catch(() => undefined);
-    } catch (caught) {
-      const code = caught instanceof Error && "code" in caught ? String((caught as { code: unknown }).code) : "";
-      setPendingDelete(null);
-      setDeleteError(code === "REPORT_DELETE_BLOCKED_GENERATING" ? DELETE_BLOCKED_GENERATING
-        : code === "REPORT_NOT_FOUND" ? `${label} report no longer exists.`
-        : code === "REPORT_CLIENT_MISMATCH" ? "This report belongs to another client and was not deleted."
-        : code === "REPORT_VERSION_CONFLICT" ? `${label} report changed while you were confirming. Nothing was deleted; try again.`
-        : `${label} report could not be deleted.`);
-      if (code === "REPORT_NOT_FOUND") { setReports((current) => current.filter((item) => item.id !== report.id)); onReportDeleted?.(report); }
-    } finally { setDeleting(false); }
+  // Delete Report (inline, per row): exactly this report, by id and this page's client id; nothing else changes.
+  const deleteReport = (report: ReportDraft) => api.deleteClientReport(clientId, report.id);
+  const reportRemoved = (report: ReportDraft) => {
+    // The row disappears at once; Recent Reports and any open copy reconcile; the list then refetches.
+    setReports((current) => current.filter((item) => item.id !== report.id));
+    onReportDeleted?.(report);
+    void Promise.resolve().then(() => api.listReportDrafts({ clientId })).then((drafts) => { if (Array.isArray(drafts)) setReports(drafts); }).catch(() => undefined);
   };
   const confirmClientDelete = async () => {
     if (!summary || deletingClient) return;
@@ -597,13 +572,6 @@ function ClientDetail({ api, clientId, now, reportSync, onReportDeleted, onClien
   const profile = summary.setup.profile;
   const ready = summary.status === "READY";
   const metricLabel = profile?.conversionMetric.label ?? "Placed Order";
-  // The three most recent completed months, plus every month that has a report.
-  const recentMonths = profile?.timezone ? getCompletedMonthOptions(now(), profile.timezone, 3).map(({ month }) => month) : [];
-  // A weekly report's stored month is only a bucket: it never fills a month row.
-  const monthlyReports = reports.filter((report) => !isWeeklyReport(report));
-  const weeklyReports = reports.filter(isWeeklyReport).sort((left, right) => right.period.startDate.localeCompare(left.period.startDate));
-  const months = [...new Map([...monthlyReports.map((report) => report.reportMonth), ...recentMonths].map((month) => [toMonthValue(month), month])).values()]
-    .sort((left, right) => toMonthValue(right).localeCompare(toMonthValue(left)));
   const verified = (item: ClientSetupItemKey) => summary.blockers.some((blocker) => blocker.item === item) ? "Not verified" : "Verified";
   return <main aria-label="Client Detail">
     <section className="card">
@@ -624,7 +592,7 @@ function ClientDetail({ api, clientId, now, reportSync, onReportDeleted, onClien
         <button className="primary" disabled={!ready} onClick={onCreateReport}>Create New Report</button>
         <button onClick={onEdit}>{ready ? "Edit Client Setup" : "Continue Client Setup"}</button>
         <button onClick={onAdvanced}>Advanced / Debug</button>
-        <button className="danger" disabled={deletingClient} onClick={() => { setClientDeleteError(null); setPendingDelete(null); setConfirmingClientDelete(true); }}>Delete Client</button>
+        <button className="danger" disabled={deletingClient} onClick={() => { setClientDeleteError(null); setConfirmingClientDelete(true); }}>Delete Client</button>
       </div>
       {clientDeleteError && <p role="alert" className="notice error-notice">{clientDeleteError}</p>}
       {confirmingClientDelete && <div role="alertdialog" aria-modal="true" aria-labelledby="delete-client-title" className="notice error-notice delete-confirmation">
@@ -635,32 +603,11 @@ function ClientDetail({ api, clientId, now, reportSync, onReportDeleted, onClien
         <div className="actions"><button autoFocus disabled={deletingClient} onClick={() => setConfirmingClientDelete(false)}>Cancel</button><button className="danger-solid" disabled={deletingClient} onClick={() => void confirmClientDelete()}>{deletingClient ? "Deleting…" : "Delete Client"}</button></div>
       </div>}
     </section>
-    <section className="card" aria-label="Reports"><h2>Reports</h2>
-      {months.length === 0 ? <p className="empty">No reports yet.</p> : <ul className="recent-list">{months.map((month) => {
-        const report = monthlyReports.find((item) => toMonthValue(item.reportMonth) === toMonthValue(month));
-        return <li key={toMonthValue(month)}><div className="recent-report"><strong>{formatReportMonth(month)}</strong><span>{report ? reportStatusLabel(report.status) : "Not created"}</span></div>
-          {report && <div className="recent-actions"><button onClick={() => onOpenReport(report.id)}>Open Report</button><button className="danger" aria-label={`Delete ${formatReportMonth(report.reportMonth)} report`} disabled={deleting} onClick={() => requestDelete(report)}>Delete Report</button></div>}</li>;
-      })}</ul>}
-      {weeklyReports.length > 0 && <><h3 className="report-group-heading">Weekly</h3><ul className="recent-list" aria-label="Weekly reports">{weeklyReports.map((report) => <li key={report.id}><div className="recent-report"><span className="report-type-badge weekly">Weekly</span><strong>{formatReportPeriodTitle(report)}</strong><span>{reportStatusLabel(report.status)}</span></div>
-        <div className="recent-actions"><button onClick={() => onOpenReport(report.id)}>Open Report</button><button className="danger" aria-label={`Delete weekly ${formatReportPeriodTitle(report)} report`} disabled={deleting} onClick={() => requestDelete(report)}>Delete Report</button></div></li>)}</ul></>}
-      {deleteNotice && <p role="status" className="notice success-notice">{deleteNotice}</p>}
-      {deleteError && <p role="alert" className="notice error-notice">{deleteError}</p>}
-      {pendingDelete && <div role="alertdialog" aria-modal="true" aria-labelledby="delete-report-title" className="notice error-notice delete-confirmation">
-        <strong id="delete-report-title">Delete {isWeeklyReport(pendingDelete) ? `weekly ${formatReportPeriodTitle(pendingDelete)}` : formatReportMonth(pendingDelete.reportMonth)} report?</strong>
-        <p>Client:<br /><strong>{summary.name}</strong></p>
-        <p>This will remove this report and its stored report data.</p>
-        <p>Client setup and other months' reports are not changed. Google Drive files are not deleted.</p>
-        <div className="actions"><button autoFocus disabled={deleting} onClick={() => setPendingDelete(null)}>Cancel</button><button className="danger-solid" disabled={deleting} onClick={() => void confirmDelete()}>{deleting ? "Deleting…" : "Delete Report"}</button></div>
-      </div>}
-    </section>
+    <ClientReportHistory clientId={summary.clientId} reports={reports} onOpen={onOpenReport} onDelete={deleteReport} onRemoved={reportRemoved} />
   </main>;
 }
 
-const DELETE_BLOCKED_GENERATING = "This report is currently generating. Try again after generation finishes.";
 
-function reportStatusLabel(status: ReportDraft["status"]): string {
-  return status === "generated" ? "Generated" : status === "auto_validated" ? "Validated" : status === "failed" ? "Failed" : status === "generating" ? "Generating" : "In progress";
-}
 
 function CreateMonthlyReport({ api, clientId, parentLabel, now, onBack, onCreated, onOpenReport }: { api: ApiClient; clientId: string; parentLabel: string; now: () => Date; onBack(): void; onCreated(report: ReportDraft): void; onOpenReport(id: string): void }) {
   const [summary, setSummary] = useState<ClientSetupSummary | null>(null);

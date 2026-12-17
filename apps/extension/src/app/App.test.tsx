@@ -863,7 +863,7 @@ describe("extension report workflow", () => {
     expect(api.deleteReportDraft).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "Open Report" })).toBeInTheDocument();
   });
-  it("shows explicit recent report actions and deletes only the confirmed report", async () => {
+  it("shows explicit recent report actions and deletes only the confirmed report after an inline confirmation (no typed DELETE)", async () => {
     const otherReport: ReportDraft = {
       ...report, id: "22222222-2222-4222-8222-222222222222",
       client: { id: "client-2", name: "Second Client", timezone: "America/New_York", currency: null },
@@ -876,19 +876,18 @@ describe("extension report workflow", () => {
     const user = userEvent.setup(); renderApp(api);
     const firstReport = (await screen.findByText("Orion Supplements")).closest("li")!;
     expect(within(firstReport).getByRole("button", { name: "Open Report" })).toBeInTheDocument();
-    await user.click(within(firstReport).getByRole("button", { name: "Delete Report" }));
-    const dialog = screen.getByRole("dialog", { name: "Delete report?" });
-    await user.type(within(dialog).getByRole("textbox", { name: "Type DELETE to confirm" }), "wrong");
-    expect(within(dialog).getByRole("button", { name: "Delete Report" })).toBeDisabled();
+    await user.click(within(firstReport).getByRole("button", { name: "Delete August 2026 Monthly report" }));
+    const confirmation = within(firstReport).getByRole("group", { name: "Delete August 2026 Monthly report?" });
+    expect(screen.queryByRole("textbox", { name: /DELETE/ })).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await user.click(within(confirmation).getByRole("button", { name: "Cancel" }));
     expect(api.deleteReportDraft).not.toHaveBeenCalled();
-    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
-    expect(api.deleteReportDraft).not.toHaveBeenCalled();
-    await user.click(within(firstReport).getByRole("button", { name: "Delete Report" }));
-    const confirmedDialog = screen.getByRole("dialog", { name: "Delete report?" });
-    await user.type(within(confirmedDialog).getByRole("textbox", { name: "Type DELETE to confirm" }), "DELETE");
-    await user.click(within(confirmedDialog).getByRole("button", { name: "Delete Report" }));
-    expect(await screen.findByRole("status")).toHaveTextContent("August 2026 report deleted.");
+    expect(within(firstReport).getByRole("button", { name: "Open Report" })).toBeInTheDocument();
+    await user.click(within(firstReport).getByRole("button", { name: "Delete August 2026 Monthly report" }));
+    await user.click(within(firstReport).getByRole("button", { name: "Confirm Delete" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("August 2026 Monthly report deleted.");
     expect(api.deleteReportDraft).toHaveBeenCalledWith(report.id, report.version);
+    expect(api.deleteReportDraft).toHaveBeenCalledTimes(1);
     expect(screen.queryByText("Orion Supplements")).toBeNull();
     expect(screen.getByText("Second Client")).toBeInTheDocument();
   });
@@ -899,15 +898,13 @@ describe("extension report workflow", () => {
     });
     const user = userEvent.setup(); renderApp(api);
     const recentReport = (await screen.findByText("Orion Supplements")).closest("li")!;
-    await user.click(within(recentReport).getByRole("button", { name: "Delete Report" }));
-    const dialog = screen.getByRole("dialog", { name: "Delete report?" });
-    await user.type(within(dialog).getByRole("textbox", { name: "Type DELETE to confirm" }), "DELETE");
-    await user.click(within(dialog).getByRole("button", { name: "Delete Report" }));
-    expect(await within(dialog).findByRole("alert")).toHaveTextContent("This report was updated somewhere else.");
+    await user.click(within(recentReport).getByRole("button", { name: "Delete August 2026 Monthly report" }));
+    await user.click(within(recentReport).getByRole("button", { name: "Confirm Delete" }));
+    expect(await within(screen.getByRole("region", { name: "Recent Reports" })).findByRole("alert")).toHaveTextContent("August 2026 Monthly report changed while you were confirming. Nothing was deleted");
     expect(within(recentReport).getByText("Orion Supplements")).toBeInTheDocument();
     expect(api.deleteReportDraft).toHaveBeenCalledWith(report.id, report.version);
   });
-  it("requires DELETE confirmation before deleting a report and refreshes the setup view", async () => {
+  it("deletes an open report from Report options with an inline confirmation and returns to the client page", async () => {
     const api = mockApi({
       listReportDrafts: vi.fn().mockResolvedValueOnce([report]).mockResolvedValueOnce([]),
       deleteReportDraft: vi.fn().mockResolvedValue(undefined),
@@ -916,19 +913,14 @@ describe("extension report workflow", () => {
     await user.click(await screen.findByRole("button", { name: "Open Report" }));
     await user.click(screen.getByText("Report options"));
     await user.click(screen.getByRole("button", { name: "Delete Report" }));
-    const dialog = screen.getByRole("dialog", { name: "Delete report?" });
-    expect(within(dialog).getByText("Orion Supplements")).toBeInTheDocument();
-    const confirmation = within(dialog).getByRole("textbox", { name: "Type DELETE to confirm" });
-    await user.type(confirmation, "delete");
-    expect(within(dialog).getByRole("button", { name: "Delete Report" })).toBeDisabled();
-    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
-    expect(screen.queryByRole("dialog")).toBeNull();
+    const confirmation = screen.getByRole("group", { name: "Delete August 2026 Monthly report?" });
+    expect(screen.queryByRole("textbox", { name: /DELETE/ })).toBeNull();
+    await user.click(within(confirmation).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("group", { name: "Delete August 2026 Monthly report?" })).toBeNull();
     expect(api.deleteReportDraft).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: "Delete Report" }));
-    const confirmedDialog = screen.getByRole("dialog", { name: "Delete report?" });
-    await user.type(within(confirmedDialog).getByRole("textbox", { name: "Type DELETE to confirm" }), "DELETE");
-    await user.click(within(confirmedDialog).getByRole("button", { name: "Delete Report" }));
-    expect(await screen.findByRole("status")).toHaveTextContent("August 2026 report deleted.");
+    await user.click(within(screen.getByRole("group", { name: "Delete August 2026 Monthly report?" })).getByRole("button", { name: "Confirm Delete" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("August 2026 Monthly report deleted.");
     expect(api.deleteReportDraft).toHaveBeenCalledWith(report.id, report.version);
     expect(screen.queryByRole("button", { name: "Open Report" })).toBeNull();
   });
@@ -986,7 +978,7 @@ describe("extension report workflow", () => {
       await user.click(backNavigation());
       const detail = await screen.findByRole("main", { name: "Client Detail" });
       expect(within(detail).getByRole("heading", { name: "Orion Supplements" })).toBeInTheDocument();
-      expect(within(screen.getByRole("region", { name: "Reports" })).getByText("August 2026").closest("li")).toHaveTextContent("In progress");
+      expect(within(screen.getByRole("region", { name: "Monthly Reports" })).getByText("August 2026").closest("li")).toHaveTextContent("In progress");
       expect(backNavigation()).toHaveTextContent("← Clients");
       expect(window.sessionStorage.getItem("tention.active-report-id")).toBeNull();
       for (const mutation of [api.deleteReportDraft, api.deleteClientReport, api.deleteClient, api.applyEvent, api.createReportDraft, api.uploadScreenshotImage, api.saveClientReportTargets]) expect(mutation).not.toHaveBeenCalled();
@@ -2282,7 +2274,7 @@ describe("client onboarding (phase 1) before monthly reports (phase 2)", () => {
     it("6, 14, 15. Report (opened from its client) → that client; the selected client and report stay correct", async () => {
       const { api, user } = start([october(), { ...october(), id: "d2222222-2222-4222-8222-222222222222", client: clientReportSnapshot(club()) }]);
       await openSteven(user);
-      const openOctober = async () => user.click(within(within(screen.getByRole("region", { name: "Reports" })).getByText("October 2026").closest("li")!).getByRole("button", { name: "Open Report" }));
+      const openOctober = async () => user.click(within(within(screen.getByRole("region", { name: "Monthly Reports" })).getByText("October 2026").closest("li")!).getByRole("button", { name: "Open Report" }));
       await openOctober();
       expect(await screen.findByRole("button", { name: "← Steven Dann" })).toBe(backNavigation());
       await user.click(backNavigation());
@@ -2319,7 +2311,7 @@ describe("client onboarding (phase 1) before monthly reports (phase 2)", () => {
       // Report → Client → Clients.
       await user.click(backNavigation());
       await screen.findByRole("main", { name: "Client Detail" });
-      expect(within(screen.getByRole("region", { name: "Reports" })).getByText("October 2026").closest("li")).not.toHaveTextContent("Not created");
+      expect(within(screen.getByRole("region", { name: "Monthly Reports" })).getByText("October 2026").closest("li")).not.toHaveTextContent("Not created");
       await user.click(backNavigation());
       expect(await screen.findByRole("heading", { name: "Clients" })).toBeInTheDocument();
       expect(api.createReportDraft).toHaveBeenCalledTimes(1);
@@ -2430,10 +2422,10 @@ describe("client onboarding (phase 1) before monthly reports (phase 2)", () => {
       const septemberWeek = weekly("e4444444-4444-4444-8444-444444444444", "2026-09-28", "2026-10-04", "2026-09-21", "2026-09-27");
       const { user } = start([octoberMonthly(), septemberWeek]);
       await user.click(await screen.findByRole("button", { name: "Steven Dann READY" }));
-      const list = await screen.findByRole("region", { name: "Reports" });
-      expect(within(within(list).getByText("September 2026").closest("li")!).getByText("Not created")).toBeInTheDocument();
+      const list = await screen.findByRole("region", { name: "Monthly Reports" });
+      expect(within(list).queryByText("September 2026")).toBeNull();
       expect(within(within(list).getByText("October 2026").closest("li")!).getByText("Generated")).toBeInTheDocument();
-      const weeklyList = within(list).getByRole("list", { name: "Weekly reports" });
+      const weeklyList = screen.getByRole("region", { name: "Weekly Reports" });
       expect(within(weeklyList).getByText("Sep 28 – Oct 4, 2026")).toBeInTheDocument();
       expect(within(weeklyList).getByText("Weekly")).toBeInTheDocument();
     });
@@ -2443,8 +2435,9 @@ describe("client onboarding (phase 1) before monthly reports (phase 2)", () => {
       const { user } = start([octoberMonthly(), week]);
       // Recent Reports loads once a report has been opened; open the weekly one and go back to Clients.
       await user.click(await screen.findByRole("button", { name: "Steven Dann READY" }));
-      const list = await screen.findByRole("region", { name: "Reports" });
-      await user.click(within(within(list).getByRole("list", { name: "Weekly reports" })).getByRole("button", { name: "Open Report" }));
+      const list = await screen.findByRole("region", { name: "Monthly Reports" });
+      expect(list).toBeInTheDocument();
+      await user.click(within(screen.getByRole("region", { name: "Weekly Reports" })).getByRole("button", { name: "Open Report" }));
       expect(await screen.findByText("Weekly report", { selector: ".kicker" })).toBeInTheDocument();
       expect(screen.getByText("Report Type").closest("span")).toHaveTextContent("Weekly");
       expect(screen.queryByText("Report Month")).toBeNull();
@@ -2463,81 +2456,190 @@ describe("client onboarding (phase 1) before monthly reports (phase 2)", () => {
     });
   });
 
-  describe("Delete Report in a client's Reports list (one month only)", () => {
-    const monthReport = (id: string, month: number, status: ReportDraft["status"]): ReportDraft => ({ ...report, id, client: clientReportSnapshot(readySteven()), reportMonth: { year: 2026, month: month as ReportDraft["reportMonth"]["month"] }, status });
+  describe("Client report history: Monthly and Weekly groups with inline Delete (one report only)", () => {
+    const monthReport = (id: string, month: number, status: ReportDraft["status"], clientTargets = readySteven()): ReportDraft => ({ ...report, id, client: clientReportSnapshot(clientTargets), reportMonth: { year: 2026, month: month as ReportDraft["reportMonth"]["month"] }, status });
+    const weekReport = (id: string, startDate: string, endDate: string, status: ReportDraft["status"] = "generated"): ReportDraft => ({
+      ...report, id, client: clientReportSnapshot(readySteven()), reportType: "weekly", reportMonth: { year: Number(startDate.slice(0, 4)), month: Number(startDate.slice(5, 7)) as ReportDraft["reportMonth"]["month"] },
+      period: { startDate, endDate, previousStartDate: "2026-01-01", previousEndDate: "2026-01-07" }, status,
+    });
     const october = () => monthReport("55555555-5555-4555-8555-555555555555", 10, "generated");
     const september = () => monthReport("66666666-6666-4666-8666-666666666666", 9, "captures_incomplete");
     const july = () => monthReport("77777777-7777-4777-8777-777777777777", 7, "failed");
-    async function openSteven(drafts: ReportDraft[]) {
-      const backendState = backend([readySteven()], drafts);
+    const weekOct = () => weekReport("88888888-0000-4000-8000-000000000001", "2026-10-23", "2026-10-29");
+    const weekNov = () => weekReport("88888888-0000-4000-8000-000000000002", "2026-10-30", "2026-11-05");
+    async function openSteven(drafts: ReportDraft[], clients = [readySteven()]) {
+      const backendState = backend(clients, drafts);
       const user = userEvent.setup(); renderOnboarding(backendState.api);
       await user.click(await screen.findByRole("button", { name: "Steven Dann READY" }));
-      const list = await screen.findByRole("region", { name: "Reports" });
-      return { ...backendState, user, list, row: (month: string) => within(list).getByText(month).closest("li")! };
+      const list = await screen.findByRole("region", { name: "Monthly Reports" });
+      const weeklyList = screen.getByRole("region", { name: "Weekly Reports" });
+      const titles = (region: HTMLElement) => within(region).queryAllByRole("listitem").map((item) => item.querySelector("strong")!.textContent);
+      return { ...backendState, user, list, weeklyList, titles, row: (month: string) => within(list).getByText(month).closest("li")!, weekRow: (range: string) => within(weeklyList).getByText(range).closest("li")! };
     }
 
-    it("12. shows Open Report and Delete Report on every report row", async () => {
-      const { list, row } = await openSteven([october(), september(), july()]);
-      for (const month of ["October 2026", "September 2026", "July 2026"]) {
-        expect(within(row(month)).getByRole("button", { name: "Open Report" })).toBeInTheDocument();
-        expect(within(row(month)).getByRole("button", { name: `Delete ${month} report` })).toHaveTextContent("Delete Report");
-      }
-      expect(within(list).getByRole("button", { name: "Delete October 2026 report" })).toHaveClass("danger");
+    it("1–7. groups Monthly and Weekly separately, shows every report newest first, weekly by exact range, with counts", async () => {
+      const { list, weeklyList, titles } = await openSteven([september(), weekOct(), july(), october(), weekNov()]);
+      expect(titles(list)).toEqual(["October 2026", "September 2026", "July 2026"]);
+      expect(titles(weeklyList)).toEqual(["Oct 30 – Nov 5, 2026", "Oct 23–29, 2026"]);
+      expect(within(list).getByRole("heading")).toHaveTextContent("Monthly Reports (3)");
+      expect(within(weeklyList).getByRole("heading")).toHaveTextContent("Weekly Reports (2)");
+      // A weekly report never appears as a month in the Monthly group, and no placeholder months are shown.
+      expect(within(list).queryByText("November 2026")).toBeNull();
+      expect(within(list).queryByText("Not created")).toBeNull();
+      expect(within(weeklyList).queryByText(/^(October|November) 2026$/)).toBeNull();
     });
 
-    it("asks for confirmation first and names the month and client; 11. Cancel deletes nothing", async () => {
+    it("8–11. every Monthly and Weekly row has Open Report and Delete; Open opens that exact report", async () => {
+      const { api, user, list, weeklyList, row, weekRow } = await openSteven([october(), september(), weekNov()]);
+      for (const month of ["October 2026", "September 2026"]) {
+        expect(within(row(month)).getByRole("button", { name: "Open Report" })).toBeInTheDocument();
+        expect(within(row(month)).getByRole("button", { name: `Delete ${month} Monthly report` })).toHaveTextContent("Delete");
+      }
+      expect(within(weekRow("Oct 30 – Nov 5, 2026")).getByRole("button", { name: "Delete Weekly Oct 30 – Nov 5, 2026" })).toHaveClass("danger");
+      expect(within(list).getAllByRole("button", { name: /^Delete / })).toHaveLength(2);
+      expect(within(weeklyList).getAllByRole("button", { name: /^Delete / })).toHaveLength(1);
+      await user.click(within(weekRow("Oct 30 – Nov 5, 2026")).getByRole("button", { name: "Open Report" }));
+      await waitFor(() => expect(api.getReportDraft).toHaveBeenCalledWith(weekNov().id));
+    });
+
+    it("8. Open Monthly opens that month's report", async () => {
       const { api, user, row } = await openSteven([october(), september()]);
-      await user.click(within(row("October 2026")).getByRole("button", { name: "Delete October 2026 report" }));
-      const dialog = screen.getByRole("alertdialog", { name: "Delete October 2026 report?" });
-      expect(dialog).toHaveTextContent("Client:Steven Dann");
-      expect(dialog).toHaveTextContent("This will remove this report and its stored report data.");
-      expect(within(dialog).getByRole("button", { name: "Delete Report" })).toHaveClass("danger-solid");
-      expect(api.deleteClientReport).not.toHaveBeenCalled();
-      await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+      await user.click(within(row("September 2026")).getByRole("button", { name: "Open Report" }));
+      await waitFor(() => expect(api.getReportDraft).toHaveBeenCalledWith(september().id));
+    });
+
+    it("12–14. Delete shows an inline confirmation on that row only (no typed DELETE, no dialog); Cancel deletes nothing", async () => {
+      const { api, user, row } = await openSteven([october(), september()]);
+      await user.click(within(row("October 2026")).getByRole("button", { name: "Delete October 2026 Monthly report" }));
+      const confirmation = within(row("October 2026")).getByRole("group", { name: "Delete October 2026 Monthly report?" });
+      expect(within(confirmation).getByRole("button", { name: "Confirm Delete" })).toHaveClass("danger-solid");
+      expect(screen.queryByRole("textbox", { name: /DELETE/ })).toBeNull();
+      expect(screen.queryByRole("dialog")).toBeNull();
       expect(screen.queryByRole("alertdialog")).toBeNull();
+      expect(within(row("September 2026")).getByRole("button", { name: "Open Report" })).toBeInTheDocument();
+      expect(api.deleteClientReport).not.toHaveBeenCalled();
+      await user.click(within(confirmation).getByRole("button", { name: "Cancel" }));
+      expect(within(row("October 2026")).queryByRole("group")).toBeNull();
       expect(api.deleteClientReport).not.toHaveBeenCalled();
       expect(row("October 2026")).toHaveTextContent("Generated");
     });
 
-    it("13. deletes only the selected month, removes its row at once, stays on the client page, and the client stays READY", async () => {
-      const { api, user, list, row } = await openSteven([october(), september(), july()]);
+    it("22. only one row confirms at a time", async () => {
+      const { user, row, weekRow } = await openSteven([october(), september(), weekNov()]);
+      await user.click(within(row("October 2026")).getByRole("button", { name: "Delete October 2026 Monthly report" }));
+      await user.click(within(weekRow("Oct 30 – Nov 5, 2026")).getByRole("button", { name: "Delete Weekly Oct 30 – Nov 5, 2026" }));
+      expect(screen.getAllByRole("button", { name: "Confirm Delete" })).toHaveLength(1);
+      expect(within(weekRow("Oct 30 – Nov 5, 2026")).getByRole("group", { name: "Delete Weekly Oct 30 – Nov 5, 2026?" })).toBeInTheDocument();
+      expect(within(row("October 2026")).getByRole("button", { name: "Open Report" })).toBeInTheDocument();
+    });
+
+    it("15–21. Confirm deletes only the selected report, removes its row at once, stays on the client page, and the client stays READY", async () => {
+      const { api, user, list, weeklyList, row } = await openSteven([october(), september(), july(), weekNov()]);
       // The history refresh never answers: the row must still go away immediately.
       vi.mocked(api.listReportDrafts).mockImplementation(() => new Promise(() => undefined));
-      await user.click(within(row("July 2026")).getByRole("button", { name: "Delete July 2026 report" }));
-      await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete Report" }));
-      expect(await screen.findByRole("status")).toHaveTextContent("July 2026 report deleted.");
+      await user.click(within(row("July 2026")).getByRole("button", { name: "Delete July 2026 Monthly report" }));
+      await user.click(within(row("July 2026")).getByRole("button", { name: "Confirm Delete" }));
+      expect(await within(list).findByRole("status")).toHaveTextContent("July 2026 Monthly report deleted.");
       expect(api.deleteClientReport).toHaveBeenCalledTimes(1);
       expect(api.deleteClientReport).toHaveBeenCalledWith("steven-dann", "77777777-7777-4777-8777-777777777777");
       expect(within(list).queryByText("July 2026")).toBeNull();
+      expect(within(list).getByRole("heading")).toHaveTextContent("Monthly Reports (2)");
       expect(row("October 2026")).toHaveTextContent("Generated");
       expect(row("September 2026")).toHaveTextContent("In progress");
+      expect(within(weeklyList).getByText("Oct 30 – Nov 5, 2026")).toBeInTheDocument();
       expect(screen.getByRole("heading", { name: "Steven Dann" })).toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Create New Report" })).toBeEnabled();
       expect(api.saveClientReportTargets).not.toHaveBeenCalled();
+      expect(api.deleteClient).not.toHaveBeenCalled();
+    });
+
+    it("15. deleting a Weekly report removes only that week; the message stays in the Weekly group", async () => {
+      const { api, user, list, weeklyList, weekRow } = await openSteven([october(), weekOct(), weekNov()]);
+      await user.click(within(weekRow("Oct 23–29, 2026")).getByRole("button", { name: "Delete Weekly Oct 23–29, 2026" }));
+      await user.click(within(weekRow("Oct 23–29, 2026")).getByRole("button", { name: "Confirm Delete" }));
+      expect(await within(weeklyList).findByRole("status")).toHaveTextContent("Weekly Oct 23–29, 2026 report deleted.");
+      expect(api.deleteClientReport).toHaveBeenCalledWith("steven-dann", weekOct().id);
+      expect(within(weeklyList).queryByText("Oct 23–29, 2026")).toBeNull();
+      expect(within(weeklyList).getByText("Oct 30 – Nov 5, 2026")).toBeInTheDocument();
+      expect(within(list).getByText("October 2026")).toBeInTheDocument();
+    });
+
+    it("18. another client's reports are never shown or touched (stable client id, even with the same display name)", async () => {
+      const twin = targets("steven-dann-2", { profile: { name: "Steven Dann", timezone: "America/New_York", currency: "USD", conversionMetric: { label: "Placed Order", providerMetricId: "SD2met" }, sections: null }, businessReview: { dashboardUrl: "https://www.klaviyo.com/analytics/dashboards/01SD2", displayName: "Business Review", accountLabel: "SD2" }, sourceUrls: READY_SOURCES });
+      const theirs = monthReport("99999999-9999-4999-8999-999999999999", 8, "generated", twin);
+      const backendState = backend([readySteven(), twin], [october(), theirs]);
+      const user = userEvent.setup(); renderOnboarding(backendState.api);
+      await user.click((await screen.findAllByRole("button", { name: "Steven Dann READY" }))[0]!);
+      const list = await screen.findByRole("region", { name: "Monthly Reports" });
+      const shown = within(list).queryAllByRole("listitem").map((item) => item.querySelector("strong")!.textContent);
+      expect(shown.length).toBe(1);
+      expect(["October 2026", "August 2026"]).toContain(shown[0]);
+      const row = within(list).getAllByRole("listitem")[0]!;
+      await user.click(within(row).getByRole("button", { name: /^Delete / }));
+      await user.click(within(row).getByRole("button", { name: "Confirm Delete" }));
+      await within(list).findByRole("status");
+      expect(backendState.api.deleteClientReport).toHaveBeenCalledTimes(1);
+      const [clientId, reportId] = vi.mocked(backendState.api.deleteClientReport).mock.calls[0]!;
+      expect((clientId === "steven-dann" && reportId === october().id) || (clientId === "steven-dann-2" && reportId === theirs.id)).toBe(true);
+      expect(backendState.reports.some((draft) => draft.client.id !== clientId)).toBe(true);
     });
 
     it("15. a generated report's Drive files are reported as not deleted", async () => {
-      const { user, row } = await openSteven([october()]);
-      await user.click(within(row("October 2026")).getByRole("button", { name: "Delete October 2026 report" }));
-      await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete Report" }));
-      expect(await screen.findByRole("status")).toHaveTextContent("October 2026 report deleted. Drive files were not deleted.");
-      // A recent month stays listed as "Not created" so it can be created again; the report's buttons are gone.
-      expect(row("October 2026")).toHaveTextContent("Not created");
-      expect(within(row("October 2026")).queryByRole("button")).toBeNull();
+      const { user, list, row } = await openSteven([october()]);
+      await user.click(within(row("October 2026")).getByRole("button", { name: "Delete October 2026 Monthly report" }));
+      await user.click(within(row("October 2026")).getByRole("button", { name: "Confirm Delete" }));
+      expect(await within(list).findByRole("status")).toHaveTextContent("October 2026 Monthly report deleted. Drive files were not deleted.");
+      // 23. the Monthly group is now empty and says so.
+      expect(within(list).getByText("No monthly reports yet.")).toBeInTheDocument();
     });
 
-    it("5. blocks a generating report without opening the confirmation or calling the API", async () => {
-      const { api, user, row } = await openSteven([monthReport("88888888-8888-4888-8888-888888888888", 10, "generating")]);
-      await user.click(within(row("October 2026")).getByRole("button", { name: "Delete October 2026 report" }));
-      expect(screen.getByRole("alert")).toHaveTextContent("This report is currently generating. Try again after generation finishes.");
-      expect(screen.queryByRole("alertdialog")).toBeNull();
+    it("23 + 24. empty Monthly and empty Weekly states; the other group still shows its reports", async () => {
+      const onlyWeekly = await openSteven([weekNov()]);
+      expect(within(onlyWeekly.list).getByText("No monthly reports yet.")).toBeInTheDocument();
+      expect(within(onlyWeekly.weeklyList).getByText("Oct 30 – Nov 5, 2026")).toBeInTheDocument();
+      cleanup();
+      const onlyMonthly = await openSteven([october()]);
+      expect(within(onlyMonthly.weeklyList).getByText("No weekly reports yet.")).toBeInTheDocument();
+      expect(within(onlyMonthly.list).getByText("October 2026")).toBeInTheDocument();
+    });
+
+    it("25. a long history keeps every report reachable (Show more), newest first", async () => {
+      const weeks = Array.from({ length: 45 }, (_, index) => {
+        const start = new Date(Date.UTC(2026, 9, 30) - index * 7 * 86_400_000);
+        const end = new Date(start.getTime() + 6 * 86_400_000);
+        return weekReport(`a0000000-0000-4000-8000-${String(index).padStart(12, "0")}`, start.toISOString().slice(0, 10), end.toISOString().slice(0, 10));
+      });
+      const { user, weeklyList, titles } = await openSteven([...weeks].reverse());
+      expect(within(weeklyList).getByRole("heading")).toHaveTextContent("Weekly Reports (45)");
+      expect(titles(weeklyList)).toHaveLength(20);
+      expect(titles(weeklyList)[0]).toBe("Oct 30 – Nov 5, 2026");
+      await user.click(within(weeklyList).getByRole("button", { name: "Show more (25 more)" }));
+      await user.click(within(weeklyList).getByRole("button", { name: "Show more (5 more)" }));
+      expect(titles(weeklyList)).toHaveLength(45);
+      expect(within(weeklyList).queryByRole("button", { name: /Show more/ })).toBeNull();
+    });
+
+    it("26. a generating report is not deleted: no confirmation, no API call, a clear message", async () => {
+      const { api, user, list, row } = await openSteven([monthReport("88888888-8888-4888-8888-888888888888", 10, "generating")]);
+      await user.click(within(row("October 2026")).getByRole("button", { name: "Delete October 2026 Monthly report" }));
+      expect(within(list).getByRole("alert")).toHaveTextContent("This report is currently generating. Try again after generation finishes. Nothing was deleted.");
+      expect(screen.queryByRole("button", { name: "Confirm Delete" })).toBeNull();
       expect(api.deleteClientReport).not.toHaveBeenCalled();
+    });
+
+    it("26. the backend refusing a delete because generation started meanwhile keeps the report and explains why", async () => {
+      const { api, user, list, row } = await openSteven([october()]);
+      vi.mocked(api.deleteClientReport).mockRejectedValueOnce(new ApiError("REPORT_DELETE_BLOCKED_GENERATING", "busy", 409));
+      await user.click(within(row("October 2026")).getByRole("button", { name: "Delete October 2026 Monthly report" }));
+      await user.click(within(row("October 2026")).getByRole("button", { name: "Confirm Delete" }));
+      expect(await within(list).findByRole("alert")).toHaveTextContent("This report is currently generating. Try again after generation finishes. Nothing was deleted.");
+      expect(row("October 2026")).toHaveTextContent("Generated");
     });
 
     it("10. the deleted month can be created again from the client's saved READY setup", async () => {
       const { api, user, row } = await openSteven([october(), september()]);
-      await user.click(within(row("October 2026")).getByRole("button", { name: "Delete October 2026 report" }));
-      await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete Report" }));
+      await user.click(within(row("October 2026")).getByRole("button", { name: "Delete October 2026 Monthly report" }));
+      await user.click(within(row("October 2026")).getByRole("button", { name: "Confirm Delete" }));
       await screen.findByRole("status");
       await user.click(screen.getByRole("button", { name: "Create New Report" }));
       await user.click(await screen.findByRole("button", { name: "Create & Start Automatic Capture" }));
@@ -2567,7 +2669,7 @@ describe("client onboarding (phase 1) before monthly reports (phase 2)", () => {
     const clientList = () => screen.queryByRole("region", { name: "Clients" });
     async function openClient(user: ReturnType<typeof userEvent.setup>, label = "Steven Dann READY", index = 0) {
       await user.click((await screen.findAllByRole("button", { name: label }))[index]!);
-      return screen.findByRole("region", { name: "Reports" });
+      return screen.findByRole("region", { name: "Monthly Reports" });
     }
     async function confirmDelete(user: ReturnType<typeof userEvent.setup>) {
       await user.click(screen.getByRole("button", { name: "Delete Client" }));
@@ -2732,9 +2834,9 @@ describe("client onboarding (phase 1) before monthly reports (phase 2)", () => {
     it("16 + 17. Delete Report on the same page still deletes one month only and never calls Delete Client", async () => {
       const { api, user, store } = start();
       const reports = await openClient(user);
-      await user.click(within(within(reports).getByText("October 2026").closest("li")!).getByRole("button", { name: "Delete October 2026 report" }));
-      await user.click(within(screen.getByRole("alertdialog", { name: "Delete October 2026 report?" })).getByRole("button", { name: "Delete Report" }));
-      expect(await within(reports).findByRole("status")).toHaveTextContent("October 2026 report deleted.");
+      await user.click(within(within(reports).getByText("October 2026").closest("li")!).getByRole("button", { name: "Delete October 2026 Monthly report" }));
+      await user.click(within(within(reports).getByText("October 2026").closest("li")!).getByRole("button", { name: "Confirm Delete" }));
+      expect(await within(reports).findByRole("status")).toHaveTextContent("October 2026 Monthly report deleted.");
       expect(api.deleteClientReport).toHaveBeenCalledWith("steven-dann", OCTOBER_ID);
       expect(api.deleteClient).not.toHaveBeenCalled();
       expect(store.has("steven-dann")).toBe(true);
@@ -2755,7 +2857,7 @@ describe("client onboarding (phase 1) before monthly reports (phase 2)", () => {
       // Setup → client page → Clients: the re-added client (same stable ID) is listed again with an empty history.
       await user.click(await screen.findByRole("button", { name: "← Steven Dann" }));
       expect(await screen.findByRole("heading", { name: "Steven Dann" })).toBeInTheDocument();
-      expect(within(screen.getByRole("region", { name: "Reports" })).queryByRole("button", { name: "Open Report" })).toBeNull();
+      expect(within(screen.getByRole("region", { name: "Monthly Reports" })).queryByRole("button", { name: "Open Report" })).toBeNull();
       await user.click(screen.getByRole("button", { name: "← Clients" }));
       expect(await within(clientList()!).findByRole("button", { name: /^Steven Dann / })).toBeInTheDocument();
     });
@@ -2782,15 +2884,15 @@ describe("client onboarding (phase 1) before monthly reports (phase 2)", () => {
     afterEach(() => { vi.unstubAllGlobals(); });
     const recentList = () => screen.getByRole("heading", { name: "Recent Reports" }).closest("section")!;
     const recentRow = (client: string, month: string) => within(recentList()).queryAllByRole("listitem").find((item) => item.textContent?.includes(client) && item.textContent.includes(month)) ?? null;
-    const clientReports = () => screen.getByRole("region", { name: "Reports" });
+    const clientReports = () => screen.getByRole("region", { name: "Monthly Reports" });
     const clientRow = (month: string) => within(clientReports()).getByText(month).closest("li")!;
     async function openStevenPage(user: ReturnType<typeof userEvent.setup>) {
       await user.click(await screen.findByRole("button", { name: "Steven Dann READY" }));
-      await screen.findByRole("region", { name: "Reports" });
+      await screen.findByRole("region", { name: "Monthly Reports" });
     }
     async function deleteFromClientPage(user: ReturnType<typeof userEvent.setup>, month: string) {
-      await user.click(within(clientRow(month)).getByRole("button", { name: `Delete ${month} report` }));
-      await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete Report" }));
+      await user.click(within(clientRow(month)).getByRole("button", { name: `Delete ${month} Monthly report` }));
+      await user.click(within(clientRow(month)).getByRole("button", { name: "Confirm Delete" }));
     }
 
     it("1–4, 9, 10, 13, 15. a client-page delete removes it from client Reports and Recent Reports at once; other months and clients remain", async () => {
@@ -2799,11 +2901,9 @@ describe("client onboarding (phase 1) before monthly reports (phase 2)", () => {
       expect(recentRow("Steven Dann", "September 2026")).not.toBeNull();
       const listCallsBefore = vi.mocked(api.listReportDrafts).mock.calls.length;
       await deleteFromClientPage(user, "September 2026");
-      expect(await within(clientReports()).findByRole("status")).toHaveTextContent("September 2026 report deleted.");
-      // Client Reports: the month stays as "Not created" (it can be created again) with no Open/Delete.
-      expect(clientRow("September 2026")).toHaveTextContent("Not created");
-      expect(within(clientRow("September 2026")).queryByRole("button", { name: "Open Report" })).toBeNull();
-      expect(within(clientRow("September 2026")).queryByRole("button", { name: /Delete/ })).toBeNull();
+      expect(await within(clientReports()).findByRole("status")).toHaveTextContent("September 2026 Monthly report deleted.");
+      // Client Reports: the row is gone at once (no Open/Delete left for it); the client page stays open.
+      expect(within(clientReports()).queryByText("September 2026")).toBeNull();
       // Recent Reports: gone, with no Open/Delete left anywhere for it.
       await waitFor(() => expect(recentRow("Steven Dann", "September 2026")).toBeNull());
       // Other months of this client and other clients remain.
@@ -2822,12 +2922,10 @@ describe("client onboarding (phase 1) before monthly reports (phase 2)", () => {
       await openStevenPage(user);
       // The client page's refetch never answers: the row must still go at once.
       vi.mocked(api.listReportDrafts).mockImplementation((filters?: { clientId?: string }) => filters?.clientId ? new Promise(() => undefined) : Promise.resolve([]));
-      await user.click(within(recentRow("Steven Dann", "September 2026")!).getByRole("button", { name: "Delete Report" }));
-      const dialog = screen.getByRole("dialog", { name: "Delete report?" });
-      await user.type(within(dialog).getByRole("textbox", { name: "Type DELETE to confirm" }), "DELETE");
-      await user.click(within(dialog).getByRole("button", { name: "Delete Report" }));
-      await waitFor(() => expect(clientRow("September 2026")).toHaveTextContent("Not created"));
-      expect(within(clientRow("September 2026")).queryByRole("button")).toBeNull();
+      const recent = recentRow("Steven Dann", "September 2026")!;
+      await user.click(within(recent).getByRole("button", { name: "Delete September 2026 Monthly report" }));
+      await user.click(within(recent).getByRole("button", { name: "Confirm Delete" }));
+      await waitFor(() => expect(within(clientReports()).queryByText("September 2026")).toBeNull());
       expect(clientRow("October 2026")).toHaveTextContent("In progress");
     });
 
@@ -2839,14 +2937,12 @@ describe("client onboarding (phase 1) before monthly reports (phase 2)", () => {
       expect(window.sessionStorage.getItem("tention.active-report-id")).toBe(SEPTEMBER_ID);
       await user.click(screen.getByText("Report options"));
       await user.click(screen.getByRole("button", { name: "Delete Report" }));
-      const dialog = screen.getByRole("dialog", { name: "Delete report?" });
-      await user.type(within(dialog).getByRole("textbox", { name: "Type DELETE to confirm" }), "DELETE");
-      await user.click(within(dialog).getByRole("button", { name: "Delete Report" }));
-      expect(await screen.findByRole("status")).toHaveTextContent("September 2026 report deleted.");
+      await user.click(within(screen.getByRole("group", { name: "Delete September 2026 Monthly report?" })).getByRole("button", { name: "Confirm Delete" }));
+      expect(await screen.findByRole("status")).toHaveTextContent("September 2026 Monthly report deleted.");
       expect(await screen.findByRole("heading", { name: "Steven Dann" })).toBeInTheDocument();
       expect(screen.queryByText("Report options")).toBeNull();
       expect(window.sessionStorage.getItem("tention.active-report-id")).toBeNull();
-      await waitFor(() => expect(clientRow("September 2026")).toHaveTextContent("Not created"));
+      await waitFor(() => expect(within(clientReports()).queryByText("September 2026")).toBeNull());
       expect(recentRow("Steven Dann", "September 2026")).toBeNull();
     });
 
@@ -2907,7 +3003,7 @@ describe("client onboarding (phase 1) before monthly reports (phase 2)", () => {
       await openStevenPage(user);
       vi.mocked(api.deleteClientReport).mockRejectedValueOnce(new ApiError("NETWORK_ERROR", "offline", null));
       await deleteFromClientPage(user, "September 2026");
-      expect(await within(clientReports()).findByRole("alert")).toHaveTextContent("September 2026 report could not be deleted.");
+      expect(await within(clientReports()).findByRole("alert")).toHaveTextContent("September 2026 Monthly report could not be deleted.");
       expect(clientRow("September 2026")).toHaveTextContent("Generated");
       expect(within(clientRow("September 2026")).getByRole("button", { name: "Open Report" })).toBeInTheDocument();
       expect(recentRow("Steven Dann", "September 2026")).not.toBeNull();
@@ -3171,9 +3267,9 @@ describe("client onboarding (phase 1) before monthly reports (phase 2)", () => {
     const fakes = discoveryFakes();
     const user = userEvent.setup(); renderOnboarding(api, fakes);
     await user.click(await screen.findByRole("button", { name: "Steven Dann READY" }));
-    const reports = await screen.findByRole("region", { name: "Reports" });
+    const reports = await screen.findByRole("region", { name: "Monthly Reports" });
     expect(within(reports).getByText("September 2026").closest("li")).toHaveTextContent("Generated");
-    expect(within(reports).getByText("October 2026").closest("li")).toHaveTextContent("Not created");
+    expect(within(reports).queryByText("October 2026")).toBeNull();
     await user.click(screen.getByRole("button", { name: "Create New Report" }));
     await user.click(await screen.findByRole("button", { name: "Create & Start Automatic Capture" }));
     await waitFor(() => expect(api.createReportDraft).toHaveBeenCalledWith(expect.objectContaining({ client: { id: "steven-dann" }, reportMonth: { year: 2026, month: 10 } })));

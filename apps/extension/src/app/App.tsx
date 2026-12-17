@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ReportHistoryRow } from "../features/report-history/ReportHistoryRow.js";
+import { deletedNotice, deleteFailureMessage, deleteQuestion, DELETE_BLOCKED_GENERATING } from "../features/report-history/report-history.js";
 import { generateOrJoin } from "../features/final-report/generation-in-progress.js";
 import { ApiError, reportPeriodExpectation, type ApiClient, type DevelopmentReviewPdfStatus, type ReportMutationEvent } from "@tention/api-client";
 import { extensionApiBaseUrl } from "../lib/api/client.js";
@@ -106,10 +108,6 @@ export function App({ api, captureService = unavailableCaptureService, navigatio
   const [loadingReport, setLoadingReport] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [deleteTarget, setDeleteTarget] = useState<ReportDraft | null>(null);
-  const [deleteConfirmation, setDeleteConfirmation] = useState("");
-  const [deleteBusy, setDeleteBusy] = useState(false);
-  const [deleteError, setDeleteError] = useState<string | null>(null);
   // Every report list on screen (Recent Reports, a client's Reports) is reconciled through one step after a report is
   // deleted or found missing: `reportSync` tells the client page which IDs are gone and to refetch from the API.
   const [reportSync, setReportSync] = useState<ReportSync>({ revision: 0, removedIds: [] });
@@ -144,7 +142,6 @@ export function App({ api, captureService = unavailableCaptureService, navigatio
     if (reportRef.current && belongs(reportRef.current)) setReport(null);
     setReturnToClientId((current) => current === deleted.clientId ? null : current);
     setAutoStartReportId((current) => current && removed.has(current) ? null : current);
-    setDeleteTarget((current) => current && belongs(current) ? null : current);
     setError(null); setNotice(null);
     for (const reportId of removed) {
       writeSessionValue(pendingCaptureStorageKey(reportId), null);
@@ -203,25 +200,15 @@ export function App({ api, captureService = unavailableCaptureService, navigatio
     return () => { active = false; };
   }, [api, report?.id, report?.version]);
   const startNewReport = useCallback(() => { writeSessionValue(ACTIVE_REPORT_STORAGE_KEY, null); setReturnToClientId(null); setReport(null); }, []);
-  const requestReportDeletion = useCallback((target: ReportDraft) => {
-    setDeleteTarget(target); setDeleteConfirmation(""); setDeleteError(null);
-  }, []);
-  const cancelReportDeletion = useCallback(() => {
-    if (!deleteBusy) { setDeleteTarget(null); setDeleteConfirmation(""); setDeleteError(null); }
-  }, [deleteBusy]);
-  const deleteReport = useCallback(async () => {
-    if (!deleteTarget || deleteConfirmation !== "DELETE") return;
-    setDeleteBusy(true); setDeleteError(null);
-    try {
-      await api.deleteReportDraft(deleteTarget.id, deleteTarget.version);
-      setNotice(`${isWeeklyReport(deleteTarget) ? `Weekly ${formatReportPeriodTitle(deleteTarget)}` : formatReportMonth(deleteTarget.reportMonth)} report deleted.`); setDeleteTarget(null); setDeleteConfirmation("");
-      await reconcileRemovedReport(deleteTarget.id, deleteTarget.client.id);
-    } catch (caught) {
-      setDeleteError(caught instanceof ApiError && caught.code === "REPORT_VERSION_CONFLICT"
-        ? "This report was updated somewhere else. Reload recent reports before deleting it."
-        : caught instanceof ApiError ? caught.message : "Report could not be deleted.");
-    } finally { setDeleteBusy(false); }
-  }, [api, deleteConfirmation, deleteTarget, reconcileRemovedReport]);
+  /**
+   * Delete Report from Recent Reports or an open report, after its inline confirmation: exactly this report (by id and
+   * the version shown), then every list reconciles. Errors reach the row, which explains them; nothing is partly deleted.
+   */
+  const deleteReportNow = useCallback(async (target: ReportDraft) => {
+    await api.deleteReportDraft(target.id, target.version);
+    setNotice(deletedNotice(target));
+    await reconcileRemovedReport(target.id, target.client.id);
+  }, [api, reconcileRemovedReport]);
 
   return <div className="app-shell">
     <header className="brand-row">
@@ -231,43 +218,64 @@ export function App({ api, captureService = unavailableCaptureService, navigatio
     {connection === "unavailable" && <section className="notice error-notice"><p>The reporting API could not be reached.</p><button onClick={() => void connect()}>Retry connection</button></section>}
     {error && <p role="alert" className="notice error-notice">{error}</p>}
     {loadingReport ? <section className="card"><BackNavigation label="Clients" onBack={cancelOpenReport} /><p className="loading">Loading report…</p></section> : report
-      ? <ReportDetail api={api} captureService={captureService} navigationService={navigationService} automaticCaptureService={automaticCaptureService} discoverBusinessReviewSource={discoverBusinessReviewSource} subscriberGrowthSource={subscriberGrowthSource} watchToolbarClick={watchToolbarClick} report={report} autoStart={autoStartReportId === report.id} onAutoStarted={() => setAutoStartReportId(null)} onReport={(updated) => { setReport(updated); writeSessionValue(ACTIVE_REPORT_STORAGE_KEY, updated.id); }} onStartNew={startNewReport} onBackToClient={() => backToClient(report.client.id)} onAutomaticRunActive={setAutomaticRunActive} onRequestDelete={requestReportDeletion} />
-      : <Home api={api} connected={connection === "connected"} recent={recent} notice={notice} now={now} discovery={discovery} reportSync={reportSync} returnToClientId={returnToClientId} onReportDeleted={(deleted) => { setNotice(null); void reconcileRemovedReport(deleted.id, deleted.client.id); }} onClientDeleted={(deleted) => void reconcileRemovedClient(deleted)} onCreated={(created, options) => { if (options.autoStart) setAutoStartReportId(created.id); setReport(created); writeSessionValue(ACTIVE_REPORT_STORAGE_KEY, created.id); setRecent((items) => [created, ...items.filter((item) => item.id !== created.id)]); }} onOpen={openReport} onRequestDelete={requestReportDeletion} />}
-    {deleteTarget && <ReportDeleteDialog report={deleteTarget} confirmation={deleteConfirmation} busy={deleteBusy} error={deleteError} onConfirmation={setDeleteConfirmation} onCancel={cancelReportDeletion} onDelete={() => void deleteReport()} />}
+      ? <ReportDetail api={api} captureService={captureService} navigationService={navigationService} automaticCaptureService={automaticCaptureService} discoverBusinessReviewSource={discoverBusinessReviewSource} subscriberGrowthSource={subscriberGrowthSource} watchToolbarClick={watchToolbarClick} report={report} autoStart={autoStartReportId === report.id} onAutoStarted={() => setAutoStartReportId(null)} onReport={(updated) => { setReport(updated); writeSessionValue(ACTIVE_REPORT_STORAGE_KEY, updated.id); }} onStartNew={startNewReport} onBackToClient={() => backToClient(report.client.id)} onAutomaticRunActive={setAutomaticRunActive} onDeleteReport={deleteReportNow} />
+      : <Home api={api} connected={connection === "connected"} recent={recent} notice={notice} now={now} discovery={discovery} reportSync={reportSync} returnToClientId={returnToClientId} onReportDeleted={(deleted) => { setNotice(null); void reconcileRemovedReport(deleted.id, deleted.client.id); }} onClientDeleted={(deleted) => void reconcileRemovedClient(deleted)} onCreated={(created, options) => { if (options.autoStart) setAutoStartReportId(created.id); setReport(created); writeSessionValue(ACTIVE_REPORT_STORAGE_KEY, created.id); setRecent((items) => [created, ...items.filter((item) => item.id !== created.id)]); }} onOpen={openReport} onDeleteReport={deleteReportNow} />}
   </div>;
 }
 
 interface HomeProps {
   api: ApiClient; connected: boolean; recent: ReportDraft[]; now: () => Date; discovery: ClientSetupDiscovery;
   notice: string | null; reportSync: ReportSync; returnToClientId: string | null; onReportDeleted(report: ReportDraft): void; onClientDeleted(deleted: DeletedClient): void;
-  onCreated(report: ReportDraft, options: { autoStart: boolean }): void; onOpen(id: string): void; onRequestDelete(report: ReportDraft): void;
+  onCreated(report: ReportDraft, options: { autoStart: boolean }): void; onOpen(id: string): void; onDeleteReport(report: ReportDraft): Promise<void>;
 }
 
 /** Phase 1 (client setup) and phase 2 (monthly reports) start from the client list; recent reports stay one click away. */
-function Home({ api, connected, recent, notice, now, discovery, reportSync, returnToClientId, onReportDeleted, onClientDeleted, onCreated, onOpen, onRequestDelete }: HomeProps) {
+function Home({ api, connected, recent, notice, now, discovery, reportSync, returnToClientId, onReportDeleted, onClientDeleted, onCreated, onOpen, onDeleteReport }: HomeProps) {
   return <main>
     {notice && <p role="status" className="notice success-notice">{notice}</p>}
     <ClientsWorkspace api={api} connected={connected} now={now} discovery={discovery} initialClientId={returnToClientId} reportSync={reportSync} onReportDeleted={onReportDeleted} onClientDeleted={onClientDeleted} onReportCreated={onCreated} onOpenReport={onOpen} />
-    <RecentReports reports={recent.filter(({ id }) => !reportSync.removedIds.includes(id))} onOpen={onOpen} onRequestDelete={onRequestDelete} />
+    <RecentReports reports={recent.filter(({ id }) => !reportSync.removedIds.includes(id))} onOpen={onOpen} onDeleteReport={onDeleteReport} />
   </main>;
 }
 
 /** Recent reports, newest first, each labelled Monthly or Weekly; filterable by type. Shows a bounded page at a time. */
 const RECENT_PAGE = 25;
-function RecentReports({ reports, onOpen, onRequestDelete }: { reports: ReportDraft[]; onOpen(id: string): void; onRequestDelete(report: ReportDraft): void }) {
+function RecentReports({ reports, onOpen, onDeleteReport }: { reports: ReportDraft[]; onOpen(id: string): void; onDeleteReport(report: ReportDraft): Promise<void> }) {
   const [filter, setFilter] = useState<"all" | "monthly" | "weekly">("all");
   const [shown, setShown] = useState(RECENT_PAGE);
+  // Same inline two-click delete as the client page: one row confirming at a time.
+  const [confirmingId, setConfirmingId] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const filtered = reports.filter((report) => filter === "all" || (filter === "weekly") === isWeeklyReport(report));
   const visible = filtered.slice(0, shown);
   const hasBoth = reports.some(isWeeklyReport) && reports.some((report) => !isWeeklyReport(report));
-  return <section className="card"><h2>Recent Reports</h2>
+  const requestDelete = (report: ReportDraft) => {
+    if (busyId) return;
+    if (report.status === "generating") { setConfirmingId(null); setDeleteError(DELETE_BLOCKED_GENERATING); return; }
+    setDeleteError(null); setConfirmingId(report.id);
+  };
+  const confirmDelete = async (report: ReportDraft) => {
+    if (busyId) return;
+    setBusyId(report.id); setDeleteError(null);
+    try { await onDeleteReport(report); setConfirmingId(null); }
+    catch (caught) { setConfirmingId(null); setDeleteError(deleteFailureMessage(report, caught instanceof ApiError ? caught.code : "")); }
+    finally { setBusyId(null); }
+  };
+  return <section className="card" aria-label="Recent Reports"><h2>Recent Reports</h2>
     {(hasBoth || filter !== "all") && <div className="segmented" role="group" aria-label="Report type filter">{(["all", "monthly", "weekly"] as const).map((value) => <button key={value} aria-pressed={filter === value} className={filter === value ? "selected" : ""} onClick={() => { setFilter(value); setShown(RECENT_PAGE); }}>{value === "all" ? "All" : value === "monthly" ? "Monthly" : "Weekly"}</button>)}</div>}
-    {filtered.length === 0 ? <p className="empty">{reports.length === 0 ? "No reports yet." : `No ${filter} reports yet.`}</p> : <ul className="recent-list">{visible.map((report) => <li key={report.id}><div className="recent-report"><span className={`report-type-badge ${isWeeklyReport(report) ? "weekly" : "monthly"}`}>{reportTypeLabel(report)}</span><strong>{report.client.name}</strong><span>{formatReportPeriodTitle(report)} · {humanize(report.status)}</span><small>Updated {new Date(report.updatedAt).toLocaleString()}</small></div><div className="recent-actions"><button onClick={() => onOpen(report.id)}>Open Report</button><button className="danger" onClick={() => onRequestDelete(report)}>Delete Report</button></div></li>)}</ul>}
+    {deleteError && <p role="alert" className="notice error-notice">{deleteError}</p>}
+    {filtered.length === 0 ? <p className="empty">{reports.length === 0 ? "No reports yet." : `No ${filter} reports yet.`}</p> : <ul className="recent-list">{visible.map((report) =>
+      <ReportHistoryRow key={report.id} report={report}
+        title={<><span className={`report-type-badge ${isWeeklyReport(report) ? "weekly" : "monthly"}`}>{reportTypeLabel(report)}</span><strong>{report.client.name}</strong></>}
+        details={<><span>{formatReportPeriodTitle(report)} · {humanize(report.status)}</span><small>Updated {new Date(report.updatedAt).toLocaleString()}</small></>}
+        confirming={confirmingId === report.id} busy={busyId === report.id}
+        onOpen={() => onOpen(report.id)} onDelete={() => requestDelete(report)} onCancel={() => setConfirmingId(null)} onConfirm={() => void confirmDelete(report)} />)}</ul>}
     {filtered.length > visible.length && <button className="text-button" onClick={() => setShown((count) => count + RECENT_PAGE)}>Show more ({filtered.length - visible.length} more)</button>}
   </section>;
 }
 
-function ReportDetail({ api, captureService, navigationService, automaticCaptureService, discoverBusinessReviewSource, subscriberGrowthSource, watchToolbarClick, report, autoStart = false, onAutoStarted, onReport, onStartNew, onBackToClient = () => undefined, onAutomaticRunActive = () => undefined, onRequestDelete }: { onBackToClient?(): void; onAutomaticRunActive?(active: boolean): void; api: ApiClient; captureService: CaptureService; navigationService: KlaviyoNavigationService; automaticCaptureService: AutoCaptureService; discoverBusinessReviewSource(input: BusinessReviewDiscoveryRequest): Promise<BusinessReviewDiscoveryResult>; subscriberGrowthSource: SubscriberGrowthSourceHooks; watchToolbarClick: (callback: () => void) => () => void; report: ReportDraft; autoStart?: boolean; onAutoStarted?(): void; onReport(report: ReportDraft): void; onStartNew(): void; onRequestDelete(report: ReportDraft): void }) {
+function ReportDetail({ api, captureService, navigationService, automaticCaptureService, discoverBusinessReviewSource, subscriberGrowthSource, watchToolbarClick, report, autoStart = false, onAutoStarted, onReport, onStartNew, onBackToClient = () => undefined, onAutomaticRunActive = () => undefined, onDeleteReport }: { onBackToClient?(): void; onAutomaticRunActive?(active: boolean): void; api: ApiClient; captureService: CaptureService; navigationService: KlaviyoNavigationService; automaticCaptureService: AutoCaptureService; discoverBusinessReviewSource(input: BusinessReviewDiscoveryRequest): Promise<BusinessReviewDiscoveryResult>; subscriberGrowthSource: SubscriberGrowthSourceHooks; watchToolbarClick: (callback: () => void) => () => void; report: ReportDraft; autoStart?: boolean; onAutoStarted?(): void; onReport(report: ReportDraft): void; onStartNew(): void; onDeleteReport(report: ReportDraft): Promise<void> }) {
   const [validation, setValidation] = useState<ReportValidationState>(report.validation);
   const [history, setHistory] = useState<Awaited<ReturnType<ApiClient["getReportHistory"]>>>([]);
   const [busy, setBusy] = useState(false);
@@ -830,7 +838,7 @@ function ReportDetail({ api, captureService, navigationService, automaticCapture
       <ul className="checklist runner-checklist">{runner.required.map((item) => <li key={item.section} className={item.section === runner.next?.section ? "current-step" : ""}><span className={`check-icon ${item.state}`}>{item.state === "approved" ? "✓" : item.section === runner.next?.section ? "→" : "○"}</span><span><strong>{item.label}</strong><small>{item.section === runner.next?.section ? "Next required capture" : checklistText(item.state, item.requirement)}</small></span>{item.state === "unapproved" && item.screenshotType && report.screenshots.some((shot) => shot.type === item.screenshotType && shot.captureOrigin === "live_acceptance_import") && <><button disabled={busy} onClick={() => selectImportedReview(item)}>Review saved capture</button>{automaticTypeSet.has(item.screenshotType) && report.status !== "generating" && <button disabled={busy || readinessLoading} onClick={() => void startAutomaticRunner("resume", item)}>Retake saved capture</button>}</>}{item.state === "approved" && <button disabled={busy} onClick={() => selectManualCapture(item)}>Retake</button>}</li>)}</ul>
     </section>
     {optional.length > 0 && <details className="card optional-sections"><summary>Optional Sections · {optional.length} available</summary><ul className="checklist">{optional.map((item) => <li key={item.section}><span className={`check-icon ${item.state}`}>{item.state === "approved" ? "✓" : "○"}</span><span><strong>{item.label}</strong><small>{checklistText(item.state, item.requirement)}</small></span>{item.state === "unapproved" && item.screenshotType && report.screenshots.some((shot) => shot.type === item.screenshotType && shot.captureOrigin === "live_acceptance_import") && <button disabled={busy} onClick={() => selectImportedReview(item)}>Review saved capture</button>}{item.state === "approved" ? <button disabled={busy} onClick={() => selectManualCapture(item)}>Retake</button> : !report.screenshots.some((shot) => shot.type === item.screenshotType && shot.captureOrigin === "live_acceptance_import") && <button disabled={busy} onClick={() => selectManualCapture(item)}>Capture</button>}</li>)}</ul></details>}
-    <details className="card report-options"><summary>Report options</summary><button className="danger" disabled={busy} onClick={() => onRequestDelete(report)}>Delete Report</button></details>
+    <ReportOptions report={report} busy={busy} onDeleteReport={onDeleteReport} />
     {conflict && <section role="alert" className="card conflict"><h2>This report was updated somewhere else.</h2><p>Reload the latest version before deciding what to do next.</p><button onClick={() => void reload()}>Reload Latest Version</button></section>}
     {actionError && <p role="alert" className="notice error-notice">{actionError}</p>}
     {preflightBlocker && <section role="alert" aria-label={preflightBlocker.title} className={`notice ${preflightBlocker.kind === "KLAVIYO_TAB_ACCESS_REQUIRED" ? "" : "error-notice"}`}><strong>{preflightBlocker.title}</strong><p>{preflightBlocker.message}</p>{preflightBlocker.resumesOnToolbarClick && <p className="support-copy">Capture continues automatically after that click.</p>}{preflightBlocker.code && <small>{preflightBlocker.code}</small>}</section>}
@@ -855,12 +863,6 @@ function ReportDetail({ api, captureService, navigationService, automaticCapture
   </main>;
 }
 
-function ReportDeleteDialog({ report, confirmation, busy, error, onConfirmation, onCancel, onDelete }: {
-  report: ReportDraft; confirmation: string; busy: boolean; error: string | null;
-  onConfirmation(value: string): void; onCancel(): void; onDelete(): void;
-}) {
-  return <section role="dialog" aria-modal="true" aria-labelledby="delete-report-title" className="card delete-dialog"><h2 id="delete-report-title">Delete report?</h2><p><strong>{report.client.name}</strong><br />{isWeeklyReport(report) ? `Weekly · ${formatReportPeriodTitle(report)}` : formatReportMonth(report.reportMonth)}</p><p className="support-copy">This permanently deletes this {isWeeklyReport(report) ? "weekly" : "monthly"} report and its stored screenshot assets.</p><label>Type DELETE to confirm<input aria-label="Type DELETE to confirm" value={confirmation} onChange={(event) => onConfirmation(event.target.value)} autoComplete="off" /></label>{error && <p role="alert" className="notice error-notice">{error}</p>}<div className="actions"><button disabled={busy} onClick={onCancel}>Cancel</button><button className="danger" disabled={busy || confirmation !== "DELETE"} onClick={onDelete}>{busy ? "Deleting…" : "Delete Report"}</button></div></section>;
-}
 
 function CaptureReview({ backLabel, api, report, items, completed, busy, completionError, onComplete, onBack, onRetake }: { backLabel: string; api: ApiClient; report: ReportDraft; items: ChecklistItem[]; completed: boolean; busy: boolean; completionError: string | null; onComplete(): void; onBack(): void; onRetake(item: ChecklistItem): void }) {
   const [images, setImages] = useState<Record<string, string>>({});
@@ -1105,4 +1107,24 @@ function ApproveAllReview({ backLabel, api, report, items, blockers, onConfirm, 
     <div className="actions"><button className="primary" disabled={!ready} onClick={onConfirm}>Approve All {items.length}</button><button onClick={onBack}>Back without approving</button></div>
     {!ready && blockers.length === 0 && Object.keys(failures).length === 0 && <p className="support-copy">Verified {loaded} / {items.length} captures…</p>}
   </main>;
+}
+
+/** Report options: Delete Report asks inline ("Delete … ? Cancel / Confirm Delete"); no typed confirmation. */
+function ReportOptions({ report, busy, onDeleteReport }: { report: ReportDraft; busy: boolean; onDeleteReport(report: ReportDraft): Promise<void> }) {
+  const [confirming, setConfirming] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const confirm = async () => {
+    setDeleting(true); setError(null);
+    try { await onDeleteReport(report); }
+    catch (caught) { setConfirming(false); setError(deleteFailureMessage(report, caught instanceof ApiError ? caught.code : "")); }
+    finally { setDeleting(false); }
+  };
+  const question = deleteQuestion(report);
+  return <details className="card report-options"><summary>Report options</summary>
+    {error && <p role="alert" className="notice error-notice">{error}</p>}
+    {confirming
+      ? <div className="inline-delete-confirmation" role="group" aria-label={question}><strong>{question}</strong><div className="actions"><button autoFocus disabled={deleting} onClick={() => setConfirming(false)}>Cancel</button><button className="danger-solid" disabled={deleting} onClick={() => void confirm()}>{deleting ? "Deleting…" : "Confirm Delete"}</button></div></div>
+      : <button className="danger" disabled={busy} onClick={() => { setError(null); if (report.status === "generating") setError(DELETE_BLOCKED_GENERATING); else setConfirming(true); }}>Delete Report</button>}
+  </details>;
 }
