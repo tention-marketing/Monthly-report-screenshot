@@ -1,3 +1,4 @@
+import { isolatedSchemaUrl } from "../test-support/isolated-schema.js";
 import { Pool } from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { applyReportEvent, createReportDraft, createWeeklyReportDraft, emptyClientReportTargets, upsertScreenshotMetadata, type ReportEvent } from "@tention/report-domain";
@@ -24,9 +25,9 @@ suite("PostgresReportDraftRepository with real PostgreSQL", () => {
   }, { now });
 
   beforeAll(async () => {
-    pool = new Pool({ connectionString: testUrl });
+    pool = new Pool({ connectionString: await isolatedSchemaUrl(testUrl!, "it_repository_suite") });
     await pool.query("DROP TABLE IF EXISTS report_pdf_artifacts, report_lifecycle_events, client_report_targets, report_drafts, schema_migrations CASCADE");
-    expect(await runMigrations(pool)).toEqual(["001_report_drafts.sql", "002_report_lifecycle_events.sql", "003_report_pdf_artifacts.sql", "004_client_report_targets.sql", "005_report_pdf_artifact_drive_delivery.sql", "006_report_pdf_artifact_google_doc.sql", "007_report_status_auto_validated.sql", "008_client_onboarding.sql", "009_report_type_weekly.sql"]);
+    expect(await runMigrations(pool)).toEqual(["001_report_drafts.sql", "002_report_lifecycle_events.sql", "003_report_pdf_artifacts.sql", "004_client_report_targets.sql", "005_report_pdf_artifact_drive_delivery.sql", "006_report_pdf_artifact_google_doc.sql", "007_report_status_auto_validated.sql", "008_client_onboarding.sql", "009_report_type_weekly.sql", "010_weekly_content.sql"]);
     expect(await runMigrations(pool)).toEqual([]);
   });
   beforeEach(async () => {

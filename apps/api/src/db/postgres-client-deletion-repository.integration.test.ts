@@ -1,3 +1,4 @@
+import { isolatedSchemaUrl } from "../test-support/isolated-schema.js";
 import { Pool } from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createReportDraft } from "@tention/report-domain";
@@ -21,11 +22,11 @@ suite("PostgresClientDeletionRepository with real PostgreSQL", () => {
   const profile = (name: string, metric: string) => ({ businessReview: null, sourceUrls: null, primaryEmailList: null, primarySmsList: null, welcomeFlow: null, welcomeFlowListing: null, customerSegment: null, nonCustomerSegment: null, signupForms: null, profile: { name, timezone: "America/New_York", currency: "USD", conversionMetric: { label: "Placed Order", providerMetricId: metric }, sections: null } });
   const report = (clientId: string, month: number) => drafts.create(createReportDraft({ client: { id: clientId, name: clientId, timezone: "America/New_York", currency: "USD" }, reportMonth: { year: 2026, month }, sections: { executive_summary: "required" } }, { now }));
   const artifact = async (reportId: string) => pool.query(`INSERT INTO report_pdf_artifacts (id, report_id, storage_key, mime_type, byte_size, sha256, source_fingerprint, template_version, generated_at, drive_delivery)
-    VALUES ($1, $2, $3, 'application/pdf', 10, $4, $4, 'monthly-report-v1', $5, '{"driveFileId":"drive-file"}'::jsonb)`, [crypto.randomUUID(), reportId, `reports/${reportId}/report.pdf`, "a".repeat(64), now.toISOString()]);
+    VALUES ($1, $2, $3, 'application/pdf', 10, $4, $4, 'tention-monthly-v1', $5, $6::jsonb)`, [crypto.randomUUID(), reportId, `reports/${reportId}/report.pdf`, "a".repeat(64), now.toISOString(), JSON.stringify({ driveUploadStatus: "uploaded", driveFileName: "Report.pdf", driveFileId: "drive-file", driveFolderId: "drive-folder", driveWebViewLink: null, driveUploadedAt: now.toISOString(), driveUploadAction: "created", driveErrorCode: null, driveAttemptedAt: now.toISOString() })]);
   const count = async (sql: string, params: unknown[]) => Number((await pool.query<{ n: string }>(`SELECT count(*) AS n FROM ${sql}`, params)).rows[0]!.n);
 
   beforeAll(async () => {
-    pool = new Pool({ connectionString: testUrl });
+    pool = new Pool({ connectionString: await isolatedSchemaUrl(testUrl!, "it_client_deletion_suite") });
     await pool.query("DROP TABLE IF EXISTS report_pdf_artifacts, report_lifecycle_events, client_report_targets, report_drafts, schema_migrations CASCADE");
     await runMigrations(pool);
   });

@@ -1,3 +1,4 @@
+import { release, rollback } from "./pool.js";
 import type { Pool, PoolClient, QueryResultRow } from "pg";
 import {
   clientDeleteBlockedGenerating, clientNotFound, ReportPersistenceError,
@@ -53,9 +54,9 @@ export class PostgresClientDeletionRepository implements ClientDeletionRepositor
       await client.query("COMMIT");
       return { clientId, reports, artifacts: parsedArtifacts };
     } catch (error) {
-      await client.query("ROLLBACK").catch(() => undefined);
+      await rollback(client);
       if (error instanceof ReportPersistenceError) throw error;
       throw new ReportPersistenceError("CLIENT_DELETE_FAILED", "Client could not be deleted.");
-    } finally { client.release(); }
+    } finally { release(client); }
   }
 }

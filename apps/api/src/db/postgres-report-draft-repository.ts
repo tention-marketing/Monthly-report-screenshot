@@ -1,7 +1,8 @@
+import { release, rollback } from "./pool.js";
 import { randomUUID } from "node:crypto";
 import { types, type Pool, type PoolClient, type QueryResultRow } from "pg";
 import {
-  ReportPersistenceError, type ReportDraftRepository, type ReportEvent,
+  ReportPersistenceError, type CreateReportDraftOptions, type ReportDraftRepository, type ReportEvent, type ReportIdentity,
 } from "@tention/report-domain";
 import {
   reportDraftSchema, reportLifecycleEventSchema, reportTypeOf, reportPdfArtifactSchema, type ReportDraft, type ReportLifecycleEvent, type ReportPdfArtifact, type ReportPdfDriveDelivery, reportPdfDriveDeliverySchema, type ReportGoogleDoc, reportGoogleDocSchema,
@@ -37,12 +38,17 @@ export interface ArtifactRow extends QueryResultRow {
 export class PostgresReportDraftRepository implements ReportDraftRepository {
   constructor(private readonly pool: Pool) {}
 
-  async create(draft: ReportDraft): Promise<ReportDraft> {
+  async create(draft: ReportDraft, options: CreateReportDraftOptions = {}): Promise<ReportDraft> {
     return this.withErrors(async () => {
       const parsed = reportDraftSchema.parse(draft);
       const client = await this.pool.connect();
       try {
         await client.query("BEGIN");
+        if (options.requireClientSetup) {
+          // FOR SHARE waits for a concurrent Delete Client (which holds FOR UPDATE on this row) and then sees it gone.
+          const setup = await client.query("SELECT 1 FROM client_report_targets WHERE client_id = $1 FOR SHARE", [parsed.client.id]);
+          if (!setup.rowCount) throw new ReportPersistenceError("CLIENT_NOT_FOUND", "This client no longer exists.");
+        }
         const result = await client.query<DraftRow>(`
           INSERT INTO report_drafts (
             id, client_id, client_name, client_timezone, client_currency, report_year, report_month,
@@ -60,12 +66,21 @@ export class PostgresReportDraftRepository implements ReportDraftRepository {
         await client.query("COMMIT");
         return stored;
       } catch (error) {
-        await client.query("ROLLBACK");
+        await rollback(client);
         if (isPgCode(error, "23505")) {
           throw new ReportPersistenceError("REPORT_DRAFT_ALREADY_EXISTS", reportTypeOf(parsed) === "weekly" ? "A weekly report already exists for this client and week." : "A report draft already exists for this client and month.");
         }
         throw error;
-      } finally { client.release(); }
+      } finally { release(client); }
+    });
+  }
+
+  async findByIdentity(identity: ReportIdentity): Promise<ReportDraft | null> {
+    return this.withErrors(async () => {
+      const result = reportTypeOf(identity) === "weekly"
+        ? await this.pool.query<DraftRow>("SELECT * FROM report_drafts WHERE report_type = 'weekly' AND client_id = $1 AND period_start = $2 AND period_end = $3", [identity.client.id, identity.period.startDate, identity.period.endDate])
+        : await this.pool.query<DraftRow>("SELECT * FROM report_drafts WHERE report_type = 'monthly' AND client_id = $1 AND report_year = $2 AND report_month = $3", [identity.client.id, identity.reportMonth.year, identity.reportMonth.month]);
+      return result.rows[0] ? parseDraftRow(result.rows[0]) : null;
     });
   }
 
@@ -94,9 +109,9 @@ export class PostgresReportDraftRepository implements ReportDraftRepository {
         await client.query("COMMIT");
         return stored;
       } catch (error) {
-        await client.query("ROLLBACK");
+        await rollback(client);
         throw error;
-      } finally { client.release(); }
+      } finally { release(client); }
     });
   }
 
@@ -106,6 +121,8 @@ export class PostgresReportDraftRepository implements ReportDraftRepository {
       try {
         await client.query("BEGIN");
         const current = await currentDraft(client, id, true);
+        // Authoritative under the row lock: a report that is generating is never deleted mid-render.
+        if (current.status === "generating") throw new ReportPersistenceError("REPORT_DELETE_BLOCKED_GENERATING", "This report is currently generating. Try again after generation finishes.");
         if (current.version !== expectedVersion) {
           throw new ReportPersistenceError(
             "REPORT_VERSION_CONFLICT", "Report draft has changed since it was read.",
@@ -117,9 +134,9 @@ export class PostgresReportDraftRepository implements ReportDraftRepository {
         await client.query("COMMIT");
         return current;
       } catch (error) {
-        await client.query("ROLLBACK");
+        await rollback(client);
         throw error;
-      } finally { client.release(); }
+      } finally { release(client); }
     } catch (error) {
       if (error instanceof ReportPersistenceError) throw error;
       throw new ReportPersistenceError("REPORT_DELETE_FAILED", "Report draft could not be deleted.");
@@ -166,9 +183,9 @@ export class PostgresReportDraftRepository implements ReportDraftRepository {
         await client.query("COMMIT");
         return stored;
       } catch (error) {
-        await client.query("ROLLBACK");
+        await rollback(client);
         throw error;
-      } finally { client.release(); }
+      } finally { release(client); }
     });
   }
 
@@ -232,9 +249,9 @@ export class PostgresReportDraftRepository implements ReportDraftRepository {
         await client.query("COMMIT");
         return parseDraftRow(updated.rows[0]);
       } catch (error) {
-        await client.query("ROLLBACK");
+        await rollback(client);
         throw error;
-      } finally { client.release(); }
+      } finally { release(client); }
     });
   }
 

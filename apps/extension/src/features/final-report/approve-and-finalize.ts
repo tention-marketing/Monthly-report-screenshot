@@ -1,3 +1,4 @@
+import { generateOrJoin } from "./generation-in-progress.js";
 import { reportPeriodExpectation, type ApiClient } from "@tention/api-client";
 import type { ReportDraft, ReportPdfArtifact, ScreenshotType } from "@tention/report-schema";
 
@@ -19,7 +20,7 @@ export class FinalizeError extends Error {
   }
 }
 
-type FinalizeApi = Pick<ApiClient, "approveImportedScreenshot" | "applyEvent" | "generatePdf" | "autoGenerateFinalReport">;
+type FinalizeApi = Pick<ApiClient, "approveImportedScreenshot" | "applyEvent" | "generatePdf" | "autoGenerateFinalReport" | "getReportDraft">;
 
 /** Statuses from which SUBMIT_FOR_REVIEW is the next step; later statuses are already reviewed. */
 const SUBMITTABLE: ReadonlySet<ReportDraft["status"]> = new Set(["draft", "data_ready", "captures_incomplete"]);
@@ -77,7 +78,10 @@ export async function approveAllAndFinalize(api: FinalizeApi, initial: ReportDra
   const automatic = report.status === "auto_validated" || report.status === "generated";
   if (!GENERATABLE.has(report.status) && !automatic) throw new FinalizeError("submitting", `The report is ${report.status}, not ready for final generation.`, report);
   onProgress({ stage: "generating", approved: total, total });
-  try { return automatic ? await api.autoGenerateFinalReport(report.id, report.version, reportPeriodExpectation(report)) : await api.generatePdf(report.id, report.version, reportPeriodExpectation(report)); }
+  const expectation = reportPeriodExpectation(report);
+  const current = report;
+  // Another request already generating this report is joined (its result returned), never duplicated.
+  try { return await generateOrJoin(api, () => automatic ? api.autoGenerateFinalReport(current.id, current.version, expectation) : api.generatePdf(current.id, current.version, expectation), current.id, expectation); }
   catch (error) { throw new FinalizeError("generating", `Final PDF generation failed (${messageOf(error)}); approved screenshots are kept.`, report, error); }
 }
 

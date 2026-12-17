@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { generateOrJoin } from "../features/final-report/generation-in-progress.js";
 import { ApiError, reportPeriodExpectation, type ApiClient, type DevelopmentReviewPdfStatus, type ReportMutationEvent } from "@tention/api-client";
 import { extensionApiBaseUrl } from "../lib/api/client.js";
 import {
@@ -501,7 +502,9 @@ function ReportDetail({ api, captureService, navigationService, automaticCapture
     if (clientSetupBlocker) { setAutoError(clientSetupBlocker); return; }
     setAutoGenerating(true); setAutoError(null); setFinalizeError(null); setActionError(null); setConflict(false);
     try {
-      const result = await api.autoGenerateFinalReport(current.id, current.version, reportPeriodExpectation(current));
+      // A teammate or another panel may already be generating this report: join that generation, never start a second.
+      const expectation = reportPeriodExpectation(current);
+      const result = await generateOrJoin(api, () => api.autoGenerateFinalReport(current.id, current.version, expectation), current.id, expectation);
       onReport(result.report); setValidation(result.report.validation); setPdfArtifact(result.artifact);
     } catch (caught) {
       if (caught instanceof ApiError && caught.code === "REPORT_VERSION_CONFLICT") setConflict(true);

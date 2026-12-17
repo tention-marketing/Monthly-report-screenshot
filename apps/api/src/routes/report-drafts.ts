@@ -22,6 +22,7 @@ import { loadPendingImport } from "../reports/automatic-capture-review.js";
 import { REPORT_CAPTURE_SPEC_V1, reportPdfArtifactSchema, screenshotSectionMapping, type ReportDraft, type ReportPdfArtifact, type ScreenshotType } from "@tention/report-schema";
 import { deliverArtifactToDrive, syncArtifactGoogleDoc, type PdfDriveDelivery, type ReportGoogleDocSync } from "../delivery/google-drive-delivery.js";
 import { renderReportGoogleDocHtml } from "../reports/report-google-doc.js";
+import { KeyedMutex } from "../concurrency.js";
 import { assertReportPeriodConsistent, finalPdfFilename, ReportMonthMismatchError } from "../reports/report-month-safety.js";
 
 interface RouteOptions {
@@ -34,6 +35,11 @@ interface RouteOptions {
    * (`clientSetupBlockers`). Production always enforces it; only fixtures for pre-onboarding behaviour turn it off.
    */
   requireClientSetupReady: boolean;
+  /**
+   * A report left "generating" longer than this (its process died mid-render) is marked failed by the next request,
+   * so it can be retried, captured or deleted again. Rendering itself is bounded far below this.
+   */
+  generationStaleAfterMs?: number;
 }
 
 /** The client's setup is not READY: the exact missing items, never a partial report. */
@@ -112,6 +118,8 @@ const listQuerySchema = z.object({
 }).strict();
 
 export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, options) => {
+  // Per-report keys only: one report's Drive/Doc writes never wait for another report's.
+  const deliveryLocks = new KeyedMutex();
   app.get("/report-drafts", async (request, reply) => {
     try {
       const query = listQuerySchema.parse(request.query);
@@ -142,8 +150,18 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
       const creationBlocker = draft.validation.errors.find(({ code }) =>
         code === "REPORT_MONTH_INCOMPLETE" || code === "REPORT_PERIOD_INCOMPLETE" || code === "INVALID_CLIENT_TIMEZONE");
       if (creationBlocker) return reply.code(400).send({ error: creationBlocker.code, message: creationBlocker.message });
-      const stored = await options.repository.create(draft);
-      return reply.code(201).send(stored);
+      try {
+        const stored = await options.repository.create(draft, { requireClientSetup: Boolean(ready) });
+        return reply.code(201).send(stored);
+      } catch (error) {
+        // Two teammates creating the same report at once: the database keeps exactly one; the other request is told
+        // which canonical report exists, so it opens that one instead of making a copy.
+        if (error instanceof ReportPersistenceError && error.code === "REPORT_DRAFT_ALREADY_EXISTS") {
+          const existing = await options.repository.findByIdentity(draft);
+          return reply.code(409).send({ error: error.code, message: error.message, existingReportId: existing?.id ?? null, existingReportVersion: existing?.version ?? null });
+        }
+        throw error;
+      }
     } catch (error) { return sendError(reply, error); }
   });
 
@@ -342,6 +360,10 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
       // A weekly capture must name this exact week; a monthly report never accepts a weekly capture.
       if ((headers["x-expected-report-type"] ?? "monthly") !== reportTypeOf(draft)) return reply.code(409).send({ error: "REPORT_TYPE_MISMATCH", message: `This capture was made for a ${headers["x-expected-report-type"] ?? "monthly"} report; this is a ${reportTypeOf(draft)} report. It was not saved.` });
       if (reportTypeOf(draft) === "weekly" && (headers["x-expected-period-start"] !== draft.period.startDate || headers["x-expected-period-end"] !== draft.period.endDate)) return reply.code(409).send({ error: "REPORT_PERIOD_MISMATCH", message: "This capture was made for another reporting week; it was not saved." });
+      // Idempotent retry: the canonical report already holds exactly these bytes with exactly this proof for this
+      // section (e.g. the response to an earlier attempt was lost to a timeout). Nothing is written again.
+      const replayed = automaticCaptureReplay(draft, routeType, request.body, headers["x-capture-proof"]);
+      if (replayed) return replayed;
       ensureExpectedVersion(draft.version, headers["x-expected-version"]);
       if (draft.status === "generating") return reply.code(409).send({ error: "REPORT_GENERATING", message: "A final report is being generated; captures cannot change now." });
       // Each report accepts exactly its own capture contract: monthly its enabled automatic sections (unchanged), weekly
@@ -398,6 +420,17 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
       }
     } catch (error) { return sendError(reply, error); }
   });
+
+  function automaticCaptureAck(saved: ReportDraft, routeType: ScreenshotType, persisted: ReportDraft["screenshots"][number], extra: Record<string, unknown> = {}) {
+    return { reportId: saved.id, clientId: saved.client.id, reportMonth: saved.reportMonth, ...(reportTypeOf(saved) === "weekly" ? { reportType: "weekly" as const, period: { startDate: saved.period.startDate, endDate: saved.period.endDate } } : {}), screenshotType: routeType, screenshotRecordId: persisted.id, captureStatus: "automatic_pass" as const, sha256: persisted.sha256, report: saved, ...extra };
+  }
+  function automaticCaptureReplay(draft: ReportDraft, routeType: ScreenshotType, body: unknown, proof: unknown) {
+    if (!Buffer.isBuffer(body)) return null;
+    const existing = draft.screenshots.find(({ type }) => type === routeType);
+    if (!existing?.sha256 || existing.captureOrigin !== AUTOMATIC_CAPTURE_ORIGIN || !existing.periodConfirmed) return null;
+    if (existing.sha256 !== createHash("sha256").update(body).digest("hex") || JSON.stringify(existing.sourceProof) !== JSON.stringify(proof)) return null;
+    return automaticCaptureAck(draft, routeType, existing, { idempotentReplay: true });
+  }
 
   /** Optional human review of a saved automatic capture: view it. Never required for automatic finalization. */
   app.get<{ Params: { id: string; type: string } }>("/report-drafts/:id/screenshots/:type/pending-image", async (request, reply) => {
@@ -537,9 +570,30 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
     } catch (error) { return sendError(reply, error); }
   });
 
+  /**
+   * Drive and Doc writes for one report run one at a time in this process (a double click, a retry racing the
+   * generation's own delivery). A request that waited behind an identical one returns that result instead of writing
+   * again. Different reports never wait for each other. Across processes, the Drive layer converges duplicates.
+   */
+  async function deliveredWhileWaiting(draft: ReportDraft, before: ReportPdfArtifact, kind: "drive" | "doc"): Promise<ReportPdfArtifact | null> {
+    const latest = (await options.repository.listArtifacts(draft.id)).find(({ id }) => id === before.id);
+    if (!latest) return null;
+    // Only a delivery recorded by the request we waited behind (the record changed meanwhile) counts.
+    if (kind === "drive") return latest.driveDelivery?.driveUploadStatus === "uploaded" && JSON.stringify(latest.driveDelivery) !== JSON.stringify(before.driveDelivery ?? null) ? latest : null;
+    return latest.googleDoc?.googleDocStatus === "synced" && JSON.stringify(latest.googleDoc) !== JSON.stringify(before.googleDoc ?? null) ? latest : null;
+  }
+
   async function syncGoogleDoc(draft: ReportDraft, artifact: ReportPdfArtifact, model: ReportDocumentModel, force = false, adoptDocId: string | null = null): Promise<ReportPdfArtifact> {
     if (!options.googleDocSync) return artifact;
-    const synced = await syncArtifactGoogleDoc(options.repository, options.googleDocSync, draft, artifact, renderReportGoogleDocHtml(model), options.now, force, adoptDocId).catch(() => artifact);
+    return deliveryLocks.runExclusive(`doc:${draft.id}`, async (waited) => {
+      // An explicit overwrite (force) or adoption is always performed; a plain sync just completed by the request ahead is not repeated.
+      const done = !waited || force || adoptDocId ? null : await deliveredWhileWaiting(draft, artifact, "doc");
+      return done ?? syncGoogleDocNow(draft, artifact, model, force, adoptDocId);
+    });
+  }
+
+  async function syncGoogleDocNow(draft: ReportDraft, artifact: ReportPdfArtifact, model: ReportDocumentModel, force: boolean, adoptDocId: string | null): Promise<ReportPdfArtifact> {
+    const synced = await syncArtifactGoogleDoc(options.repository, options.googleDocSync!, draft, artifact, renderReportGoogleDocHtml(model), options.now, force, adoptDocId).catch(() => artifact);
     if (synced.googleDoc?.googleDocStatus === "failed") app.log.warn({ reportId: draft.id, artifactId: artifact.id, googleDocErrorCode: synced.googleDoc.googleDocErrorCode }, "Google Doc copy failed; the canonical PDF and screenshots are unaffected and it can be retried.");
     return synced;
   }
@@ -547,7 +601,11 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
   /** Drive delivery after the canonical artifact is persisted: its outcome is recorded, and it never fails generation. */
   async function deliverToDrive(draft: ReportDraft, artifact: ReportPdfArtifact, bytes: Buffer): Promise<ReportPdfArtifact> {
     if (!options.pdfDriveDelivery) return artifact;
-    const delivered = await deliverArtifactToDrive(options.repository, options.pdfDriveDelivery, draft, artifact, bytes, options.now).catch(() => artifact);
+    return deliveryLocks.runExclusive(`drive:${draft.id}`, async (waited) => (waited ? await deliveredWhileWaiting(draft, artifact, "drive") : null) ?? deliverToDriveNow(draft, artifact, bytes));
+  }
+
+  async function deliverToDriveNow(draft: ReportDraft, artifact: ReportPdfArtifact, bytes: Buffer): Promise<ReportPdfArtifact> {
+    const delivered = await deliverArtifactToDrive(options.repository, options.pdfDriveDelivery!, draft, artifact, bytes, options.now).catch(() => artifact);
     if (delivered.driveDelivery?.driveUploadStatus === "failed") app.log.warn({ reportId: draft.id, artifactId: artifact.id, driveErrorCode: delivered.driveDelivery.driveErrorCode }, "Google Drive delivery failed; the canonical PDF is unaffected and delivery can be retried.");
     return delivered;
   }
@@ -571,13 +629,17 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
       if (model.weekly && !model.weekly.summary.ok) return weeklySummaryBlocked(reply, model.weekly.summary.issues);
       // A weekly report records the template it is generated with (weekly-v2), so its artifact is always found again.
       const started = applyReportEvent(withCurrentWeeklyTemplate(draft), "START_GENERATION", { now: options.now() });
-      const generating = await options.repository.saveWithLifecycleEvent(started, expectedVersion, "START_GENERATION");
+      // The generation lock: START_GENERATION is a versioned update, so of several simultaneous requests (any process)
+      // exactly one owns this generation; the others are told it is in progress, or given its finished result.
+      let generating: ReportDraft;
+      try { generating = await options.repository.saveWithLifecycleEvent(started, expectedVersion, "START_GENERATION"); }
+      catch (error) { return await resolveGenerationConflict(reply, draft.id, error); }
       let pdf: Buffer;
       try { const page = pdfPageFor(model); pdf = await (page ? options.pdfRenderer.render(renderReportHtml(model), page) : options.pdfRenderer.render(renderReportHtml(model))); }
-      catch {
+      catch (renderError) {
         const failed = applyReportEvent(generating, "GENERATION_FAILED", { now: options.now() });
         await options.repository.saveWithLifecycleEvent(failed, generating.version, "GENERATION_FAILED");
-        throw new PdfRendererError("PDF rendering failed.");
+        throw renderError instanceof PdfRendererError && renderError.code === "PDF_RENDER_QUEUE_TIMEOUT" ? renderError : new PdfRendererError("PDF rendering failed.");
       }
       const artifactId = crypto.randomUUID();
       const asset = await options.pdfArtifactStorage.put(`reports/${draft.id}/artifacts/${artifactId}.pdf`, pdf);
@@ -595,16 +657,59 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
     }
   }
 
+  /**
+   * A request that lost the generation race (its expected version moved on): another request is generating this report
+   * right now (REPORT_GENERATION_IN_PROGRESS, retry later), or already finished it with the same captures (its result
+   * is returned; nothing is rendered or uploaded twice). Any other change is an ordinary version conflict.
+   */
+  async function resolveGenerationConflict(reply: FastifyReply, reportId: string, error: unknown) {
+    if (!(error instanceof ReportPersistenceError) || error.code !== "REPORT_VERSION_CONFLICT") throw error;
+    const current = await options.repository.getById(reportId);
+    if (current?.status === "generating" || (current?.status === "auto_validated" && Date.parse(current.updatedAt) > options.now().getTime() - 120_000)) return generationInProgress(reply, current);
+    if (current?.status === "generated") {
+      const artifact = await currentArtifactFor(current);
+      if (artifact) return { report: current, artifact, idempotentReplay: true };
+    }
+    throw error;
+  }
+  function generationInProgress(reply: FastifyReply, current: ReportDraft) {
+    return reply.code(409).send({ error: "REPORT_GENERATION_IN_PROGRESS", message: "This report is already being generated (possibly by a teammate). It will be ready shortly; nothing was started twice.", reportId: current.id, currentVersion: current.version, retryable: true });
+  }
+  /**
+   * A generation whose process died leaves the report "generating" forever. Once it is older than the stale limit, the
+   * next request records GENERATION_FAILED (versioned, so only one request does it) and the report can be retried.
+   * Returns the report as it now is.
+   */
+  async function recoverStaleGeneration(draft: ReportDraft): Promise<ReportDraft> {
+    if (draft.status !== "generating") return draft;
+    const staleAfter = options.generationStaleAfterMs ?? 10 * 60_000;
+    if (options.now().getTime() - Date.parse(draft.updatedAt) < staleAfter) return draft;
+    try {
+      const failed = applyReportEvent(draft, "GENERATION_FAILED", { now: options.now() });
+      const recovered = await options.repository.saveWithLifecycleEvent(failed, draft.version, "GENERATION_FAILED");
+      app.log.warn({ reportId: draft.id, clientId: draft.client.id, staleSince: draft.updatedAt, operation: "generation.stale_recovered" }, "A stale generation was marked failed so the report can be retried.");
+      return recovered;
+    } catch (error) {
+      if (error instanceof ReportPersistenceError && error.code === "REPORT_VERSION_CONFLICT") return (await options.repository.getById(draft.id)) ?? draft;
+      throw error;
+    }
+  }
+
   app.post<{ Params: { id: string } }>("/report-drafts/:id/generate", async (request, reply) => {
     try {
       const body = generateRequestSchema.parse(request.body);
-      const draft = await options.repository.getById(request.params.id);
-      if (!draft) return reply.code(404).send({ error: "REPORT_NOT_FOUND" });
-      ensureExpectedVersion(draft.version, body.expectedVersion);
+      const found = await options.repository.getById(request.params.id);
+      if (!found) return reply.code(404).send({ error: "REPORT_NOT_FOUND" });
+      if (found.status === "generating") {
+        const recovered = await recoverStaleGeneration(found);
+        if (recovered.status === "generating") return generationInProgress(reply, recovered);
+      }
+      ensureExpectedVersion(found.version, body.expectedVersion);
+      const draft = await recoverStaleGeneration(found);
       // Fails closed before rendering, Drive or the Doc are touched when any month reference disagrees.
       assertReportPeriodConsistent(draft, { reportMonth: body.expectedReportMonth, period: body.expectedPeriod });
       await ensureClientSetupReady(draft.client.id);
-      return await generateFinal(reply, draft, body.expectedVersion);
+      return await generateFinal(reply, draft, draft.version);
     } catch (error) { return sendError(reply, error); }
   });
 
@@ -617,12 +722,23 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
   app.post<{ Params: { id: string } }>("/report-drafts/:id/auto-generate", async (request, reply) => {
     try {
       const body = generateRequestSchema.parse(request.body);
-      let draft = await options.repository.getById(request.params.id);
-      if (!draft) return reply.code(404).send({ error: "REPORT_NOT_FOUND" });
-      ensureExpectedVersion(draft.version, body.expectedVersion);
+      const found = await options.repository.getById(request.params.id);
+      if (!found) return reply.code(404).send({ error: "REPORT_NOT_FOUND" });
+      // Another request (a teammate, a double click, a retry after a timeout) is generating this report right now.
+      if (found.status === "generating" && found.version !== body.expectedVersion) {
+        const recovered = await recoverStaleGeneration(found);
+        if (recovered.status === "generating") return generationInProgress(reply, recovered);
+      }
+      // Our own retry after a lost response: the same captures were already generated; return that result.
+      if (found.status === "generated" && found.version !== body.expectedVersion) {
+        const current = await currentArtifactFor(found);
+        if (current) return { report: found, artifact: current, idempotentReplay: true };
+      }
+      ensureExpectedVersion(found.version, body.expectedVersion);
+      let draft = await recoverStaleGeneration(found);
       assertReportPeriodConsistent(draft, { reportMonth: body.expectedReportMonth, period: body.expectedPeriod });
       await ensureClientSetupReady(draft.client.id);
-      if (draft.status === "generating") throw new ReportDomainError("ILLEGAL_REPORT_TRANSITION", "A final report is already being generated.");
+      if (draft.status === "generating") return generationInProgress(reply, draft);
       if (draft.status === "ready_for_review" || draft.status === "approved") return await generateFinal(reply, draft, draft.version);
       if (draft.status === "generated") {
         // Same captures already generated: return the existing artifact; never render, upload or write a Doc twice.
@@ -640,7 +756,8 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
         const summary = weeklySummary(validated);
         if (!summary.ok) return weeklySummaryBlocked(reply, summary.issues);
       }
-      draft = await options.repository.saveWithLifecycleEvent(validated, draft.version, "AUTO_VALIDATE");
+      try { draft = await options.repository.saveWithLifecycleEvent(validated, draft.version, "AUTO_VALIDATE"); }
+      catch (error) { return await resolveGenerationConflict(reply, draft.id, error); }
       return await generateFinal(reply, draft, draft.version);
     } catch (error) { return sendError(reply, error); }
   });
@@ -766,13 +883,16 @@ function sendError(reply: FastifyReply, error: unknown) {
   }
   if (error instanceof ReportMonthMismatchError) return reply.code(409).send({ error: error.code, message: error.message, mismatches: error.mismatches });
   if (error instanceof ReportDocumentError) return reply.code(error.code === "REPORT_TEMPLATE_RETIRED" ? 409 : 400).send({ error: error.code, message: error.message });
-  if (error instanceof PdfRendererError) return reply.code(500).send({ error: "PDF_GENERATION_FAILED", message: "PDF generation failed. Please retry." });
+  if (error instanceof PdfRendererError) {
+    if (error.code === "PDF_RENDER_QUEUE_TIMEOUT") return reply.code(503).send({ error: "PDF_RENDER_BUSY", message: error.message, retryable: true });
+    return reply.code(500).send({ error: "PDF_GENERATION_FAILED", message: "PDF generation failed. Please retry." });
+  }
   if (error instanceof ReportDomainError) {
     return reply.code(400).send({ error: error.code, message: error.message, validation: error.validation });
   }
   if (error instanceof ReportPersistenceError) {
-    const status = error.code === "REPORT_NOT_FOUND" ? 404
-      : error.code === "REPORT_VERSION_CONFLICT" || error.code === "REPORT_DRAFT_ALREADY_EXISTS" ? 409 : 500;
+    const status = error.code === "REPORT_NOT_FOUND" || error.code === "CLIENT_NOT_FOUND" ? 404
+      : error.code === "REPORT_VERSION_CONFLICT" || error.code === "REPORT_DRAFT_ALREADY_EXISTS" || error.code === "REPORT_DELETE_BLOCKED_GENERATING" ? 409 : 500;
     const payload = status === 500
       ? { error: error.code, message: error.code === "DATABASE_UNAVAILABLE" ? "Report storage is unavailable."
         : error.code === "REPORT_DELETE_FAILED" ? "Report could not be deleted." : "Stored report data could not be processed." }

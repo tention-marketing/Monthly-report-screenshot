@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import Fastify from "fastify";
 import cors from "@fastify/cors";
 import { InMemoryClientReportTargetsRepository, InMemoryReportDraftRepository, type ClientDeletionRepository, type ClientReportTargetsRepository, type ReportDraftRepository } from "@tention/report-domain";
@@ -19,6 +20,13 @@ export interface AppOptions {
   clientDeletionRepository?: ClientDeletionRepository | null;
   now?: () => Date;
   allowedOrigins?: readonly string[];
+  /**
+   * "any-extension" (default, backward compatible): any chrome-extension:// origin plus allowedOrigins.
+   * "allow-list": only allowedOrigins (the Tention extension IDs of every teammate's install). Never "*".
+   */
+  extensionOriginPolicy?: "any-extension" | "allow-list";
+  /** See RouteOptions.generationStaleAfterMs. */
+  generationStaleAfterMs?: number;
   screenshotStorage?: ScreenshotStorage;
   pdfArtifactStorage?: PdfArtifactStorage;
   pdfRenderer?: PdfRenderer;
@@ -42,7 +50,36 @@ export function buildApp(options: AppOptions = {}) {
   const screenshotStorage = options.screenshotStorage ?? new InMemoryScreenshotStorage();
   const pdfArtifactStorage = options.pdfArtifactStorage ?? new InMemoryPdfArtifactStorage();
   const pdfRenderer = options.pdfRenderer ?? new PlaywrightPdfRenderer(process.env.REPORT_PDF_BROWSER_EXECUTABLE_PATH ? { executablePath: process.env.REPORT_PDF_BROWSER_EXECUTABLE_PATH } : {});
-  const app = Fastify({ logger: options.logger ?? false, bodyLimit: MAX_SCREENSHOT_BYTE_SIZE });
+  const app = Fastify({
+    // Secrets never reach the logs: credentials and cookies are redacted even if a client sends them.
+    logger: options.logger ? { redact: { paths: ["req.headers.authorization", "req.headers.cookie", "req.headers[\"x-api-key\"]", "res.headers[\"set-cookie\"]"], censor: "[redacted]" } } : false,
+    bodyLimit: MAX_SCREENSHOT_BYTE_SIZE,
+    // A caller-supplied x-request-id (the extension's run correlation) is kept when well-formed; otherwise one is made.
+    requestIdHeader: "x-request-id",
+    genReqId: () => randomUUID(),
+  });
+  app.addHook("onRequest", async (request, reply) => {
+    if (!/^[A-Za-z0-9._:-]{1,100}$/.test(request.id)) request.id = randomUUID();
+    reply.header("x-request-id", request.id);
+  });
+  // One structured line per API call: who/what/how long/result. Ids only; never bodies, headers, tokens or cookies.
+  app.addHook("onResponse", async (request, reply) => {
+    if (!options.logger) return;
+    const params = (request.params ?? {}) as Record<string, string | undefined>;
+    const headers = request.headers;
+    request.log.info({
+      requestId: request.id,
+      runId: typeof headers["x-automatic-run-id"] === "string" ? headers["x-automatic-run-id"].slice(0, 100) : undefined,
+      operation: `${request.method} ${request.routeOptions.url ?? "unmatched"}`,
+      reportId: params.id ?? params.reportId,
+      clientId: params.clientId ?? (typeof headers["x-client-id"] === "string" ? headers["x-client-id"].slice(0, 100) : undefined),
+      reportType: typeof headers["x-report-type"] === "string" ? headers["x-report-type"].slice(0, 20) : undefined,
+      expectedVersion: typeof headers["x-expected-version"] === "string" ? headers["x-expected-version"].slice(0, 20) : undefined,
+      statusCode: reply.statusCode,
+      result: reply.statusCode < 400 ? "ok" : reply.statusCode === 409 ? "conflict" : reply.statusCode < 500 ? "rejected" : "error",
+      durationMs: Math.round(reply.elapsedTime),
+    }, "api call");
+  });
   app.addContentTypeParser("image/png", { parseAs: "buffer" }, (_request, body, done) => done(null, body));
   app.setErrorHandler((error, _request, reply) => {
     if (isBodyTooLargeError(error)) {
@@ -56,7 +93,9 @@ export function buildApp(options: AppOptions = {}) {
   const configuredOrigins = new Set(options.allowedOrigins ?? []);
   app.register(cors, {
     origin(origin, callback) {
-      const allowed = origin === undefined || origin.startsWith("chrome-extension://") || configuredOrigins.has(origin);
+      // No Origin header = not a browser cross-origin request (CORS does not apply). Credentials are never allowed.
+      const anyExtension = (options.extensionOriginPolicy ?? "any-extension") === "any-extension";
+      const allowed = origin === undefined || configuredOrigins.has(origin) || (anyExtension && origin.startsWith("chrome-extension://"));
       callback(null, allowed);
     },
   });
@@ -74,6 +113,7 @@ export function buildApp(options: AppOptions = {}) {
     googleDocSync: options.googleDocSync ?? null,
     now: options.now ?? (() => new Date()),
     requireClientSetupReady: options.requireClientSetupReady ?? true,
+    ...(options.generationStaleAfterMs ? { generationStaleAfterMs: options.generationStaleAfterMs } : {}),
   });
   app.register(clientReportTargetRoutes, {
     prefix: "/api/v1",

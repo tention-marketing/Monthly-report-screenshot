@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { KeyedMutex, positiveIntegerSetting } from "../concurrency.js";
 import type { ReportDraftRepository } from "@tention/report-domain";
 import { reportTypeOf, type ReportDraft, type ReportGoogleDoc, type ReportPdfArtifact, type ReportPdfDriveDelivery } from "@tention/report-schema";
 
@@ -120,8 +121,41 @@ function requirePeriod(draft: Partial<Pick<ReportDraft, "period">>): ReportDraft
 
 function quote(value: string): string { return `'${value.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`; }
 
+/**
+ * Bounded retry for Google APIs: 429, 500, 502, 503, 504, network failures, and Drive's rate-limit 403s are retried with
+ * exponential backoff and full jitter, honouring Retry-After; every other status (400, 401, other 403s, 404…) fails at
+ * once. Retries never run forever: at most `maxRetries` after the first attempt.
+ */
+export interface GoogleApiRetryPolicy {
+  maxRetries: number; baseDelayMs: number; maxDelayMs: number; maxRetryAfterMs: number;
+  sleep: (ms: number) => Promise<void>; random: () => number;
+}
+export const DEFAULT_GOOGLE_RETRY: GoogleApiRetryPolicy = {
+  maxRetries: 4, baseDelayMs: 500, maxDelayMs: 8_000, maxRetryAfterMs: 30_000,
+  sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)), random: Math.random,
+};
+const RETRYABLE_STATUSES = new Set([429, 500, 502, 503, 504]);
+const RATE_LIMIT_REASONS = new Set(["rateLimitExceeded", "userRateLimitExceeded"]);
+/** Retry-After as seconds or an HTTP date; null when absent or unreadable. */
+export function retryAfterMs(header: string | null, now = Date.now()): number | null {
+  if (!header) return null;
+  const seconds = Number(header);
+  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
+  const date = Date.parse(header);
+  return Number.isNaN(date) ? null : Math.max(0, date - now);
+}
+
 export class GoogleDrivePdfDelivery implements PdfDriveDelivery, ReportGoogleDocSync {
-  constructor(private readonly config: GoogleDriveOAuthConfig, private readonly fetchImpl: typeof fetch = fetch, private readonly now: () => Date = () => new Date()) {}
+  private readonly retry: GoogleApiRetryPolicy;
+  /** Folder creation for the same parent and name is serialized in this process; see ensureFolder. */
+  private readonly folderLocks = new KeyedMutex();
+  private token: { value: string; expiresAt: number } | null = null;
+  private tokenRefresh: Promise<string> | null = null;
+  /** Retries performed (observability and load tests). */
+  retryCount = 0;
+  constructor(private readonly config: GoogleDriveOAuthConfig, private readonly fetchImpl: typeof fetch = fetch, private readonly now: () => Date = () => new Date(), retry: Partial<GoogleApiRetryPolicy> = {}) {
+    this.retry = { ...DEFAULT_GOOGLE_RETRY, ...retry };
+  }
 
   async deliver(input: PdfDriveDeliveryInput): Promise<PdfDriveDeliveryResult> {
     const token = await this.accessToken();
@@ -129,7 +163,7 @@ export class GoogleDrivePdfDelivery implements PdfDriveDelivery, ReportGoogleDoc
     const folderLabel = input.folderPath ? `"${input.folderPath.join(" / ")}"` : `${driveMonthFolderName(input.month)}`;
     const weeklyMarker = input.weekly ? tentionWeeklyMarker(input.weekly.clientId, input.weekly.periodStart, input.weekly.periodEnd, this.now().toISOString()) : null;
 
-    const existing = await this.children(token, monthId, input.fileName, `mimeType = '${PDF}'`);
+    const existing = await this.settledChildren(token, monthId, input.fileName, `mimeType = '${PDF}'`);
     if (existing.length > 1) throw new DriveDeliveryError("DRIVE_DUPLICATE_FILES", `The ${folderLabel} folder already holds ${existing.length} copies of "${input.fileName}"; resolve them in Drive before retrying.`);
     let fileId: string; let action: "created" | "updated";
     if (existing[0]) {
@@ -152,12 +186,26 @@ export class GoogleDrivePdfDelivery implements PdfDriveDelivery, ReportGoogleDoc
       ]);
       const created = await this.request<{ id: string }>(token, `${UPLOAD}/files?uploadType=multipart&${ALL_DRIVES}&fields=id`, { method: "POST", headers: { "content-type": `multipart/related; boundary=${boundary}` }, body: new Uint8Array(body) });
       fileId = created.id; action = "created";
+      // Another request (another process, or a retried create) may have created the same file at the same moment: keep
+      // the deterministic winner, trash our own copy, and write these bytes into the winner, so one PDF remains.
+      const winner = await this.converge(token, monthId, input.fileName, `mimeType = '${PDF}'`, fileId);
+      if (winner !== fileId) {
+        if (weeklyMarker) {
+          const current = await this.request<{ appProperties?: Record<string, string>; webViewLink?: string }>(token, `${API}/files/${encodeURIComponent(winner)}?${ALL_DRIVES}&fields=appProperties,webViewLink`);
+          const props = current.appProperties ?? {};
+          if (props.tentionManaged !== "true" || props.tentionClientId !== weeklyMarker.tentionClientId || props.tentionReportType !== "weekly" || props.tentionReportPeriod !== weeklyMarker.tentionReportPeriod) {
+            throw new DriveDeliveryError("DRIVE_FILE_NOT_TENTION_MANAGED", `Existing PDF "${input.fileName}" was not created by Tention for this client and week; it was not overwritten.`, { docId: winner, webViewLink: current.webViewLink ?? null, folderId: monthId });
+          }
+        }
+        await this.request(token, `${UPLOAD}/files/${encodeURIComponent(winner)}?uploadType=media&${ALL_DRIVES}&fields=id`, { method: "PATCH", headers: { "content-type": PDF }, body: new Uint8Array(input.bytes) });
+        fileId = winner; action = "updated";
+      }
     }
 
     // Read back: the right name, a PDF, in the month folder, of the uploaded size, and the only copy.
     const file = await this.request<{ name: string; mimeType: string; parents?: string[]; size?: string; webViewLink?: string }>(token,
       `${API}/files/${encodeURIComponent(fileId)}?${ALL_DRIVES}&fields=name,mimeType,parents,size,webViewLink`);
-    const copies = await this.children(token, monthId, input.fileName, `mimeType = '${PDF}'`);
+    const copies = await this.settledChildren(token, monthId, input.fileName, `mimeType = '${PDF}'`);
     if (file.name !== input.fileName || file.mimeType !== PDF || !file.parents?.includes(monthId) || Number(file.size) !== input.bytes.byteLength || copies.length !== 1) {
       throw new DriveDeliveryError("DRIVE_UPLOAD_UNVERIFIED", "The uploaded Drive file could not be verified after upload.");
     }
@@ -168,7 +216,7 @@ export class GoogleDrivePdfDelivery implements PdfDriveDelivery, ReportGoogleDoc
     const token = await this.accessToken();
     const monthId = input.folderPath ? await this.pathFolder(token, input.folderPath) : await this.monthFolder(token, input.year, input.month);
     const folderLabel = input.folderPath ? `"${input.folderPath.join(" / ")}"` : driveMonthFolderName(input.month);
-    const existing = await this.children(token, monthId, input.name, `mimeType = '${GOOGLE_DOC}'`);
+    const existing = await this.settledChildren(token, monthId, input.name, `mimeType = '${GOOGLE_DOC}'`);
     if (existing.length > 1) throw new DriveDeliveryError("GOOGLE_DOC_DUPLICATES", `The ${folderLabel} folder already holds ${existing.length} Docs named "${input.name}"; resolve them in Drive before retrying.`);
     const boundary = `tention-${crypto.randomUUID()}`;
     const multipart = (metadata: object) => new Uint8Array(Buffer.concat([
@@ -212,11 +260,13 @@ export class GoogleDrivePdfDelivery implements PdfDriveDelivery, ReportGoogleDoc
     } else {
       const created = await this.request<{ id: string }>(token, `${UPLOAD}/files?uploadType=multipart&${ALL_DRIVES}&fields=id`, { method: "POST", headers, body: multipart({ name: input.name, mimeType: GOOGLE_DOC, parents: [monthId], ...(marker ? { appProperties: marker } : {}) }) });
       docId = created.id; action = "created"; managedBy = "created";
+      // Same rule as the PDF: one Doc remains when two requests created it at the same moment (both wrote this report).
+      docId = await this.converge(token, monthId, input.name, `mimeType = '${GOOGLE_DOC}'`, docId);
     }
     // Read back: a native, editable Google Doc with the right name in the month folder, and the only one.
     const doc = await this.request<{ name: string; mimeType: string; parents?: string[]; version?: string; modifiedTime?: string; webViewLink?: string; capabilities?: { canEdit?: boolean }; appProperties?: Record<string, string> }>(token,
       `${API}/files/${encodeURIComponent(docId)}?${ALL_DRIVES}&fields=name,mimeType,parents,version,modifiedTime,webViewLink,capabilities(canEdit),appProperties`);
-    const copies = await this.children(token, monthId, input.name, `mimeType = '${GOOGLE_DOC}'`);
+    const copies = await this.settledChildren(token, monthId, input.name, `mimeType = '${GOOGLE_DOC}'`);
     const markerStored = !marker || (doc.appProperties?.tentionManaged === "true" && doc.appProperties.tentionClientId === marker.tentionClientId && (input.weekly
       ? doc.appProperties.tentionReportPeriod === marker.tentionReportPeriod && doc.appProperties.tentionReportType === "weekly"
       : doc.appProperties.tentionReportMonth === marker.tentionReportMonth));
@@ -246,36 +296,105 @@ export class GoogleDrivePdfDelivery implements PdfDriveDelivery, ReportGoogleDoc
     return parent;
   }
 
-  private async ensureFolder(token: string, parentId: string, name: string): Promise<string> {
-    const existing = await this.children(token, parentId, name, `mimeType = '${FOLDER}'`);
-    if (existing.length > 1) throw new DriveDeliveryError("DRIVE_DUPLICATE_FOLDERS", `Drive holds ${existing.length} folders named "${name}" in the same place; resolve them before retrying.`);
-    if (existing[0]) return existing[0].id;
-    const created = await this.request<{ id: string }>(token, `${API}/files?${ALL_DRIVES}&fields=id`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name, mimeType: FOLDER, parents: [parentId] }) });
-    return created.id;
+  /**
+   * Year/month/week folders are shared by every client's report, so two teammates' deliveries often need the same
+   * folder at once. In this process they are serialized per (parent, name); across processes a concurrent duplicate is
+   * resolved by converge() (the earliest folder wins; the just-created empty loser is trashed).
+   */
+  private ensureFolder(token: string, parentId: string, name: string): Promise<string> {
+    return this.folderLocks.runExclusive(`${parentId}\u0000${name}`, async () => {
+      const existing = await this.settledChildren(token, parentId, name, `mimeType = '${FOLDER}'`);
+      if (existing.length > 1) throw new DriveDeliveryError("DRIVE_DUPLICATE_FOLDERS", `Drive holds ${existing.length} folders named "${name}" in the same place; resolve them before retrying.`);
+      if (existing[0]) return existing[0].id;
+      const created = await this.request<{ id: string }>(token, `${API}/files?${ALL_DRIVES}&fields=id`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name, mimeType: FOLDER, parents: [parentId] }) });
+      return this.converge(token, parentId, name, `mimeType = '${FOLDER}'`, created.id);
+    });
   }
 
-  private async children(token: string, parentId: string, name: string, typeClause: string): Promise<Array<{ id: string }>> {
+  /**
+   * After creating `ownId`: when the parent now holds several same-named items, the deterministic winner (earliest
+   * createdTime, then lowest id) is kept by every racing request alike; a request whose own item lost trashes it (it was
+   * created moments ago by this request, never someone else's file) and continues with the winner.
+   */
+  private async converge(token: string, parentId: string, name: string, typeClause: string, ownId: string): Promise<string> {
+    const items = await this.children(token, parentId, name, typeClause);
+    if (items.length <= 1) return ownId;
+    const winner = [...items].sort((left, right) => (left.createdTime ?? "").localeCompare(right.createdTime ?? "") || left.id.localeCompare(right.id))[0]!.id;
+    if (winner !== ownId && items.some(({ id }) => id === ownId)) {
+      await this.request(token, `${API}/files/${encodeURIComponent(ownId)}?${ALL_DRIVES}&fields=id`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ trashed: true }) });
+    }
+    return winner;
+  }
+
+  /** The read-back copy count, allowing a racing request a moment to trash its losing duplicate (see converge). */
+  private async settledChildren(token: string, parentId: string, name: string, typeClause: string): Promise<Array<{ id: string; createdTime?: string }>> {
+    let items = await this.children(token, parentId, name, typeClause);
+    for (let attempt = 0; items.length > 1 && attempt < 5; attempt += 1) {
+      await this.retry.sleep(300 * (attempt + 1));
+      items = await this.children(token, parentId, name, typeClause);
+    }
+    return items;
+  }
+
+  private async children(token: string, parentId: string, name: string, typeClause: string): Promise<Array<{ id: string; createdTime?: string }>> {
     const q = `${quote(parentId)} in parents and name = ${quote(name)} and ${typeClause} and trashed = false`;
-    const result = await this.request<{ files: Array<{ id: string }> }>(token, `${API}/files?${ALL_DRIVES}&includeItemsFromAllDrives=true&corpora=allDrives&fields=files(id)&q=${encodeURIComponent(q)}`);
+    const result = await this.request<{ files: Array<{ id: string; createdTime?: string }> }>(token, `${API}/files?${ALL_DRIVES}&includeItemsFromAllDrives=true&corpora=allDrives&fields=files(id,createdTime)&q=${encodeURIComponent(q)}`);
     return result.files ?? [];
   }
 
+  /**
+   * One cached access token for every concurrent delivery (refreshed a minute before it expires; concurrent refreshes
+   * share one request), instead of one OAuth refresh per Drive operation.
+   */
   private async accessToken(): Promise<string> {
-    const response = await this.fetchImpl("https://oauth2.googleapis.com/token", {
+    if (this.token && this.token.expiresAt > Date.now()) return this.token.value;
+    this.tokenRefresh ??= this.refreshAccessToken().finally(() => { this.tokenRefresh = null; });
+    return this.tokenRefresh;
+  }
+
+  private async refreshAccessToken(): Promise<string> {
+    const response = await this.send("https://oauth2.googleapis.com/token", {
       method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({ client_id: this.config.clientId, client_secret: this.config.clientSecret, refresh_token: this.config.refreshToken, grant_type: "refresh_token" }),
-    }).catch(() => { throw new DriveDeliveryError("DRIVE_UNREACHABLE", "Google could not be reached."); });
-    const body = await response.json().catch(() => ({})) as { access_token?: string; error?: string };
-    if (!response.ok || !body.access_token) throw new DriveDeliveryError("DRIVE_AUTH_FAILED", `Google Drive authorization failed (${body.error ?? response.status}).`);
+    }, "Google");
+    const body = await response.json().catch(() => ({})) as { access_token?: string; error?: string; expires_in?: number };
+    if (!response.ok || !body.access_token) throw new DriveDeliveryError(response.status === 429 ? "DRIVE_RATE_LIMITED" : "DRIVE_AUTH_FAILED", `Google Drive authorization failed (${body.error ?? response.status}).`);
+    const lifetimeMs = (typeof body.expires_in === "number" && body.expires_in > 0 ? body.expires_in : 3600) * 1000;
+    this.token = { value: body.access_token, expiresAt: Date.now() + Math.max(0, lifetimeMs - 60_000) };
     return body.access_token;
   }
 
   private async request<T = unknown>(token: string, url: string, init: RequestInit = {}): Promise<T> {
-    const response = await this.fetchImpl(url, { ...init, headers: { ...(init.headers as Record<string, string> | undefined), authorization: `Bearer ${token}` } })
-      .catch(() => { throw new DriveDeliveryError("DRIVE_UNREACHABLE", "Google Drive could not be reached."); });
+    const response = await this.send(url, { ...init, headers: { ...(init.headers as Record<string, string> | undefined), authorization: `Bearer ${token}` } }, "Google Drive");
     const body = await response.json().catch(() => ({})) as { error?: { message?: string } };
-    if (!response.ok) throw new DriveDeliveryError("DRIVE_REQUEST_FAILED", `Google Drive request failed (${response.status}${body.error?.message ? `: ${body.error.message.slice(0, 160)}` : ""}).`);
+    if (!response.ok) throw new DriveDeliveryError(response.status === 429 ? "DRIVE_RATE_LIMITED" : "DRIVE_REQUEST_FAILED", `Google Drive request failed (${response.status}${body.error?.message ? `: ${body.error.message.slice(0, 160)}` : ""}).`);
     return body as T;
+  }
+
+  /** fetch with the bounded retry policy; returns the final response (ok or not) or throws DRIVE_UNREACHABLE. */
+  private async send(url: string, init: RequestInit, service: string): Promise<Response> {
+    for (let attempt = 0; ; attempt += 1) {
+      let response: Response | null = null;
+      try { response = await this.fetchImpl(url, init); }
+      catch {
+        if (attempt >= this.retry.maxRetries) throw new DriveDeliveryError("DRIVE_UNREACHABLE", `${service} could not be reached.`);
+      }
+      if (response && !(await this.isRetryable(response))) return response;
+      if (response && attempt >= this.retry.maxRetries) return response;
+      const exponential = Math.min(this.retry.maxDelayMs, this.retry.baseDelayMs * 2 ** attempt);
+      const advised = response ? retryAfterMs(response.headers.get("retry-after")) : null;
+      const delay = advised !== null ? Math.min(advised, this.retry.maxRetryAfterMs) : Math.round(this.retry.random() * exponential);
+      this.retryCount += 1;
+      await this.retry.sleep(delay);
+    }
+  }
+
+  private async isRetryable(response: Response): Promise<boolean> {
+    if (RETRYABLE_STATUSES.has(response.status)) return true;
+    if (response.status !== 403) return false;
+    // Drive reports per-user rate limits as 403 rateLimitExceeded / userRateLimitExceeded; other 403s are permanent.
+    const body = await response.clone().json().catch(() => ({})) as { error?: { errors?: Array<{ reason?: string }> } };
+    return Boolean(body.error?.errors?.some(({ reason }) => reason && RATE_LIMIT_REASONS.has(reason)));
   }
 }
 
@@ -295,7 +414,11 @@ export function createConfiguredPdfDriveDelivery(environment: NodeJS.ProcessEnv,
   }
   const value = (key: typeof DRIVE_KEYS[number]) => environment[key]?.trim() || fromFile[key] || "";
   if (DRIVE_KEYS.some((key) => !value(key))) return null;
-  return new GoogleDrivePdfDelivery({ clientId: value("GOOGLE_OAUTH_CLIENT_ID"), clientSecret: value("GOOGLE_OAUTH_CLIENT_SECRET"), refreshToken: value("GOOGLE_OAUTH_REFRESH_TOKEN"), rootFolderId: value("GOOGLE_DRIVE_ROOT_FOLDER_ID") });
+  return new GoogleDrivePdfDelivery({ clientId: value("GOOGLE_OAUTH_CLIENT_ID"), clientSecret: value("GOOGLE_OAUTH_CLIENT_SECRET"), refreshToken: value("GOOGLE_OAUTH_REFRESH_TOKEN"), rootFolderId: value("GOOGLE_DRIVE_ROOT_FOLDER_ID") }, fetch, () => new Date(), {
+    maxRetries: positiveIntegerSetting(environment, "GOOGLE_API_MAX_RETRIES", DEFAULT_GOOGLE_RETRY.maxRetries),
+    baseDelayMs: positiveIntegerSetting(environment, "GOOGLE_API_RETRY_BASE_MS", DEFAULT_GOOGLE_RETRY.baseDelayMs),
+    maxDelayMs: positiveIntegerSetting(environment, "GOOGLE_API_RETRY_MAX_MS", DEFAULT_GOOGLE_RETRY.maxDelayMs),
+  });
 }
 
 /** Delivers one canonical artifact and records the outcome on it. Never throws for a Drive failure. */

@@ -411,8 +411,22 @@ function withUpdatedScreenshotMetadata(
   return { ...next, validation: validateReportDraft(next, context) };
 }
 
+/** Options for creating a canonical report. */
+export interface CreateReportDraftOptions {
+  /**
+   * The client's setup must still exist when the report row is written (atomically with a concurrent Delete Client):
+   * a report is never created for a client deleted a moment earlier.
+   */
+  requireClientSetup?: boolean;
+}
+/** The canonical identity of a report: client + monthly + month, or client + weekly + exact period. */
+export type ReportIdentity = Pick<ReportDraft, "client" | "reportMonth" | "period"> & Partial<Pick<ReportDraft, "reportType">>;
+
 export interface ReportDraftRepository {
-  create(draft: ReportDraft): Promise<ReportDraft>;
+  /** Database uniqueness decides: a second report with the same canonical identity fails with REPORT_DRAFT_ALREADY_EXISTS. */
+  create(draft: ReportDraft, options?: CreateReportDraftOptions): Promise<ReportDraft>;
+  /** The one stored report with this canonical identity, if any. */
+  findByIdentity(identity: ReportIdentity): Promise<ReportDraft | null>;
   getById(id: string): Promise<ReportDraft | null>;
   save(draft: ReportDraft, expectedVersion: number): Promise<ReportDraft>;
   saveWithLifecycleEvent(draft: ReportDraft, expectedVersion: number, eventType: ReportEvent): Promise<ReportDraft>;
@@ -435,7 +449,7 @@ export class InMemoryReportDraftRepository implements ReportDraftRepository {
   private readonly drafts = new Map<string, ReportDraft>();
   private readonly history = new Map<string, ReportLifecycleEvent[]>();
   private readonly artifacts = new Map<string, ReportPdfArtifact[]>();
-  async create(draft: ReportDraft): Promise<ReportDraft> {
+  async create(draft: ReportDraft, _options?: CreateReportDraftOptions): Promise<ReportDraft> {
     const parsed = parseDraft(draft);
     if ([...this.drafts.values()].some((stored) => sameReportIdentityKey(stored, parsed))) {
       throw new ReportPersistenceError("REPORT_DRAFT_ALREADY_EXISTS", reportTypeOf(parsed) === "weekly" ? "A weekly report already exists for this client and week." : "A report draft already exists for this client and month.");
@@ -455,8 +469,13 @@ export class InMemoryReportDraftRepository implements ReportDraftRepository {
     this.history.set(draft.id, [...(this.history.get(draft.id) ?? []), event]);
     return saved;
   }
+  async findByIdentity(identity: ReportIdentity): Promise<ReportDraft | null> {
+    const found = [...this.drafts.values()].find((stored) => sameReportIdentityKey(stored, identity as ReportDraft));
+    return found ? structuredClone(found) : null;
+  }
   async delete(id: string, expectedVersion: number): Promise<ReportDraft> {
     const current = this.requireCurrent(id, expectedVersion);
+    if (current.status === "generating") throw new ReportPersistenceError("REPORT_DELETE_BLOCKED_GENERATING", "This report is currently generating. Try again after generation finishes.");
     this.history.delete(id);
     this.artifacts.delete(id);
     this.drafts.delete(id);

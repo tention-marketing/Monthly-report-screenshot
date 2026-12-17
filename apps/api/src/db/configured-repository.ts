@@ -1,5 +1,5 @@
 import { InMemoryClientDeletionRepository, InMemoryClientReportTargetsRepository, InMemoryReportDraftRepository, ReportPersistenceError, type ClientDeletionRepository, type ClientReportTargetsRepository, type ReportDraftRepository } from "@tention/report-domain";
-import { createPostgresPool } from "./pool.js";
+import { createSharedPostgresPool } from "./pool.js";
 import { PostgresClientDeletionRepository } from "./postgres-client-deletion-repository.js";
 import { PostgresClientReportTargetsRepository } from "./postgres-client-report-targets-repository.js";
 import { PostgresReportDraftRepository } from "./postgres-report-draft-repository.js";
@@ -11,7 +11,7 @@ export interface StorageConfiguration {
 
 export function createConfiguredRepository(environment: StorageConfiguration): ReportDraftRepository {
   if (environment.DATABASE_URL) {
-    return new PostgresReportDraftRepository(createPostgresPool(environment.DATABASE_URL));
+    return new PostgresReportDraftRepository(createSharedPostgresPool(environment.DATABASE_URL));
   }
   if (environment.REPORT_STORAGE_MODE === "memory") return new InMemoryReportDraftRepository();
   throw new ReportPersistenceError(
@@ -21,7 +21,7 @@ export function createConfiguredRepository(environment: StorageConfiguration): R
 }
 
 export function createConfiguredClientReportTargetsRepository(environment: StorageConfiguration): ClientReportTargetsRepository {
-  if (environment.DATABASE_URL) return new PostgresClientReportTargetsRepository(createPostgresPool(environment.DATABASE_URL));
+  if (environment.DATABASE_URL) return new PostgresClientReportTargetsRepository(createSharedPostgresPool(environment.DATABASE_URL));
   if (environment.REPORT_STORAGE_MODE === "memory") return new InMemoryClientReportTargetsRepository();
   throw new ReportPersistenceError(
     "DATABASE_UNAVAILABLE",
@@ -36,7 +36,7 @@ export function createConfiguredClientReportTargetsRepository(environment: Stora
 export function createConfiguredClientDeletionRepository(
   environment: StorageConfiguration, repository: ReportDraftRepository, targets: ClientReportTargetsRepository,
 ): ClientDeletionRepository | null {
-  if (environment.DATABASE_URL) return new PostgresClientDeletionRepository(createPostgresPool(environment.DATABASE_URL));
+  if (environment.DATABASE_URL) return new PostgresClientDeletionRepository(createSharedPostgresPool(environment.DATABASE_URL));
   return inMemoryClientDeletion(repository, targets);
 }
 export function inMemoryClientDeletion(repository: ReportDraftRepository, targets: ClientReportTargetsRepository): ClientDeletionRepository | null {
