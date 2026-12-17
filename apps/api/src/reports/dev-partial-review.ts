@@ -194,7 +194,7 @@ async function run(): Promise<void> {
       finalClientArtifact: false,
       reportLifecycle: { persisted: false, status: draft.status, transitionedToGenerated: false },
       sourceAcceptance: { directory: live.directory, client: live.results.client, period: { startDate: live.results.period.startDate, endDate: live.results.period.endDate }, verifiedCaptureTypes: LIVE_PARTIAL_SECTION_TYPES, hashesDistinct: true, topCampaignRows: 3, topFlowRows: 5 },
-      pdf: { path: pdfPath, byteSize: pdf.byteLength, sha256: createHash("sha256").update(pdf).digest("hex"), templateVersion: model.templateVersion, layoutVersion: model.layout.version, physicalPageCount: pageQa.pageCount, pageQa },
+      pdf: { path: pdfPath, byteSize: pdf.byteLength, sha256: createHash("sha256").update(pdf).digest("hex"), templateVersion: model.templateVersion, layoutVersion: model.templateVersion, physicalPageCount: pageQa.pageCount, pageQa },
       canonicalPageSequence: [1, 2, 3, 4, 5, 6, 8],
       includedSections: LIVE_PARTIAL_SECTION_TYPES,
       missingSections: live.results.pendingSections.map((section) => section.key === "month_comparison" ? {

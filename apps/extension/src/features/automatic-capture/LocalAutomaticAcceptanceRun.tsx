@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { MIN_KLAVIYO_VIEWPORT_WIDTH, formatZoom, klaviyoViewportTooNarrowMessage, type KlaviyoViewportNormalization, type KlaviyoZoomRestore } from "./klaviyo-viewport.js";
-import { createScreenshotSourceProof, matchesReportCaptureSpec, screenshotSourceProofSchema, verifyBusinessPerformance, type BusinessPerformanceEvidence, type ClientReportTargets, type ReportDraft, type ScreenshotType } from "@tention/report-schema";
+import { checkWeeklyShares, createScreenshotSourceProof, isBusinessPerformanceType, matchesReportCaptureSpec, reportTypeOf, screenshotSourceProofSchema, verifyBusinessPerformance, type BusinessPerformanceEvidence, type ClientReportTargets, type ReportDraft, type ReportPeriod, type ScreenshotType } from "@tention/report-schema";
 import type { ApiClient, AutomaticCaptureSectionResult } from "@tention/api-client";
 import type { AutoCaptureFailureState, AutoCaptureService, AutoCaptureState, ExecutiveSummaryAutoCaptureRequest } from "./auto-capture-service.js";
 import type { ChecklistItem } from "../report-checklist/checklist.js";
@@ -50,7 +50,19 @@ const semantic: Partial<Record<ScreenshotType, { card: string; view: string | nu
   campaign_performance: { card: "Campaign Performance Summary", view: "Overview" }, campaign_metrics: { card: "Campaign Performance Summary", view: "Metrics" },
   flow_performance: { card: "Flow Performance Summary", view: "Overview" }, flow_metrics: { card: "Flow Performance Summary", view: "Metrics" }, deliverability: { card: "Deliverability Score", view: "Email" },
   email_subscriber_growth: { card: "Subscriber growth", view: "Email → Growth" },
+  previous_period_overview: { card: "Business performance summary", view: "Previous week" },
 };
+
+/**
+ * Weekly-v2's Previous Week overview is the same Klaviyo Home card as the Executive Summary, captured for the previous
+ * seven days: it reuses the proven overview adapter with the comparison dates as its period. Every other section
+ * captures its own type for the report's own period.
+ */
+export function captureTarget(type: ScreenshotType, period: ReportPeriod): { adapterType: ScreenshotType; period: ReportPeriod } {
+  if (type !== "previous_period_overview") return { adapterType: type, period };
+  const shift = (iso: string, days: number) => { const date = new Date(`${iso}T00:00:00Z`); date.setUTCDate(date.getUTCDate() + days); return date.toISOString().slice(0, 10); };
+  return { adapterType: "overview", period: { startDate: period.previousStartDate, endDate: period.previousEndDate, previousStartDate: shift(period.previousStartDate, -7), previousEndDate: shift(period.previousStartDate, -1) } };
+}
 
 /** Local acceptance uses the real toolbar-authorized capture controllers but stores evidence outside canonical screenshots. */
 export function LocalAutomaticAcceptanceRun({ api, report, targets, plan, service, onClose, mode = "full", allSections = plan, diagnostics = false, onPersisted, closeOnSuccess = false, backLabel = "Report", onRunningChange }: Props) {
@@ -126,7 +138,8 @@ export function LocalAutomaticAcceptanceRun({ api, report, targets, plan, servic
     sectionLoop: for (let index = 0; index < plan.length; index += 1) {
       if (stopRequested.current) break;
       const item = plan[index]!; const type = item.screenshotType!; const sectionStart = performance.now();
-      const sourceUrl = configuredAutomaticCaptureUrl(type, targets);
+      const target = captureTarget(type, report.period);
+      const sourceUrl = configuredAutomaticCaptureUrl(target.adapterType, targets);
       const description = semantic[type] ?? { card: "Configured semantic reporting target", view: null };
       let proof = createScreenshotSourceProof(type, report.period);
       let passed = false; let finalError = "Capture did not complete."; let finalErrorCode = "AUTOMATIC_CAPTURE_FAILED";
@@ -151,7 +164,7 @@ export function LocalAutomaticAcceptanceRun({ api, report, targets, plan, servic
         let persistedResult: AutomaticCaptureSectionResult = {
           status: "running", attemptNumber: attempt, startedAt, finishedAt: null, durationMs: null,
           expectedUrl: safeUrl(sourceUrl), observedUrl: null, expectedSourceIdentity: proof.sourceIdentity, observedSourceIdentity: null,
-          expectedPeriod: type === "deliverability" ? null : { startDate: report.period.startDate, endDate: report.period.endDate, ...(type === "month_comparison" ? { comparisonStartDate: report.period.previousStartDate, comparisonEndDate: report.period.previousEndDate } : {}) },
+          expectedPeriod: type === "deliverability" ? null : { startDate: target.period.startDate, endDate: target.period.endDate, ...(type === "month_comparison" ? { comparisonStartDate: report.period.previousStartDate, comparisonEndDate: report.period.previousEndDate } : {}) },
           observedPeriod: null, expectedSemanticCard: description.card, expectedView: description.view, visibleControls: [], usableRowCount: null,
           screenshotResult: "pending", sourceProofResult: "pending", sha256: null, errorCode: null, errorMessage: null,
           diagnostics: { attemptNumber: attempt, maxAttempts: MAX_ATTEMPTS, stage, extensionBuild: EXTENSION_BUILD, recovery: recoveryRecord, attemptHistory: [...attemptHistory] },
@@ -166,7 +179,7 @@ export function LocalAutomaticAcceptanceRun({ api, report, targets, plan, servic
           // canonical source navigation; no prior DOM or capture state is reused. A new attempt id makes any write
           // from an abandoned earlier attempt of this section ignored.
           stage = "NAVIGATION";
-          const request: ExecutiveSummaryAutoCaptureRequest = { reportId: report.id, screenshotType: type, accountUrl: sourceUrl, period: report.period, clientName: report.client.name, clientTimezone: report.client.timezone, conversionMetric: targets?.profile?.conversionMetric.label ?? "Placed Order", desiredCampaignCount: TOP_CAMPAIGN_ROW_COUNT, attemptId: crypto.randomUUID(), recovery: { level: recovery.level, actions: recovery.actions, previousFailure: recovery.previousFailure } };
+          const request: ExecutiveSummaryAutoCaptureRequest = { reportId: report.id, screenshotType: target.adapterType, accountUrl: sourceUrl, period: target.period, clientName: report.client.name, clientTimezone: report.client.timezone, conversionMetric: targets?.profile?.conversionMetric.label ?? "Placed Order", desiredCampaignCount: TOP_CAMPAIGN_ROW_COUNT, attemptId: crypto.randomUUID(), recovery: { level: recovery.level, actions: recovery.actions, previousFailure: recovery.previousFailure } };
           lastRequest = request;
           if (recovery.actions.includes("release-capture-state")) await service.clearAll?.().catch(() => undefined);
           if (recovery.actions.includes("cool-down-before-retry")) await new Promise((resolve) => window.setTimeout(resolve, COOL_DOWN_MS));
@@ -206,15 +219,23 @@ export function LocalAutomaticAcceptanceRun({ api, report, targets, plan, servic
           }
           // The Executive Summary proof carries the report cover values, read from the period-verified card's DOM text.
           // Missing or inconsistent values fail this section (retried) instead of producing a cover that cannot be trusted.
-          if (type === "overview") {
-            const evidence = state.businessPerformanceEvidence ?? null;
+          if (isBusinessPerformanceType(type)) {
+            const read = state.businessPerformanceEvidence ?? null;
+            const weekly = reportTypeOf(report) === "weekly";
+            // Monthly proofs never carry the weekly-only share fields, so monthly records stay exactly as before.
+            const evidence = read && !weekly ? withoutShares(read) : read;
             const issues = evidence ? coverIssues(evidence, report.client.currency) : (state.businessPerformanceIssues?.length ? state.businessPerformanceIssues : ["The Business performance summary values were not read."]);
+            // Weekly-v2's summary also needs Total attributed revenue and Klaviyo's printed campaign/flow shares, consistent with the dollars.
+            if (evidence && !issues.length && weekly && type === "overview") {
+              const shares = checkWeeklyShares(evidence, report.client.currency);
+              if (!shares.ok) issues.push(...shares.issues.map(({ code, message }) => `${code}: ${message}`));
+            }
             if (!evidence || issues.length) throw Object.assign(new Error(`Report cover values could not be verified: ${issues.join(" ")}`), { code: "EXECUTIVE_SUMMARY_METRICS_UNVERIFIED", diagnostics: { businessPerformance: evidence, businessPerformanceIssues: issues } });
             proof = createScreenshotSourceProof(type, report.period, undefined, null, null, evidence);
           }
           const proofShape = screenshotSourceProofSchema.safeParse(proof);
           if (!proofShape.success) throw Object.assign(new Error(`Source proof failed schema validation: ${proofShape.error.issues.map((issue) => `${issue.path.join(".")}: ${issue.message}`).join("; ")}`), { code: "SOURCE_PROOF_SCHEMA_INVALID", permanent: true });
-          const periodOk = exactPeriod(state, report, type);
+          const periodOk = exactPeriod(state, target.period, type);
           const proofOk = matchesReportCaptureSpec(type, proof) && periodOk;
           if (!periodOk || !proofOk) throw Object.assign(new Error("The rendered period or canonical source-proof period did not match this report."), { code: "AUTOMATIC_PERIOD_PROOF_MISMATCH", diagnostics: { expectedSourceProof: proof, detectedPeriod: state.detectedPeriod, observedPeriod: state.periodEvidence ?? null } });
 
@@ -397,12 +418,17 @@ async function settleState(service: AutoCaptureService, request: ExecutiveSummar
   if (state.stage === "preparing" || state.stage === "capturing") return { request, stage: "failed", code: "CAPTURE_TIMEOUT", message: `The semantic reporting view did not finish within ${limitMs / 1000} seconds.` };
   return state as TerminalAutoCaptureState;
 }
-function exactPeriod(state: Extract<AutoCaptureState, { stage: "review_ready" }>, report: ReportDraft, type: ScreenshotType): boolean {
+/** The page must have painted exactly the period this section was captured for (the previous week for Previous Week). */
+function exactPeriod(state: Extract<AutoCaptureState, { stage: "review_ready" }>, period: ReportPeriod, type: ScreenshotType): boolean {
   if (type === "deliverability") return true; // Klaviyo explicitly defines this card as a rolling last-30-day score.
   const value = state.periodEvidence;
-  if (!value || value.startDate !== report.period.startDate || value.endDate !== report.period.endDate) return false;
-  if (type === "month_comparison") return value.comparisonStartDate === report.period.previousStartDate && value.comparisonEndDate === report.period.previousEndDate;
+  if (!value || value.startDate !== period.startDate || value.endDate !== period.endDate) return false;
+  if (type === "month_comparison") return value.comparisonStartDate === period.previousStartDate && value.comparisonEndDate === period.previousEndDate;
   return true;
+}
+function withoutShares(evidence: BusinessPerformanceEvidence): BusinessPerformanceEvidence {
+  const { campaignRevenueShare: _campaign, flowRevenueShare: _flow, ...monthly } = evidence;
+  return monthly;
 }
 async function cropTarget(source: string, target: Target, type: ScreenshotType): Promise<Blob> {
   const image = await loadImage(source);

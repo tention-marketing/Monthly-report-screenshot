@@ -2405,7 +2405,8 @@ describe("client onboarding (phase 1) before monthly reports (phase 2)", () => {
       expect(request).not.toHaveProperty("periodStart");
       expect(request).not.toHaveProperty("reportMonth");
       expect(Object.keys(request.sections)).not.toEqual(expect.arrayContaining(["signup_form"]));
-      expect(request.sections).toMatchObject({ executive_summary: "required", month_comparison: "required", deliverability: "required" });
+      // Weekly-v2 contract: Weekly Summary + Overview (previous + current week), Top Campaigns, Top Flows, optional plan. Never Monthly's sections.
+      expect(request.sections).toEqual({ executive_summary: "required", previous_period_overview: "required", top_campaigns: "required", top_flows: "required", next_week_plan: "optional" });
       // Automatic capture starts by itself for the new week and says which week it is capturing.
       expect(await screen.findByRole("heading", { name: /Automatic capture (running|paused)/ })).toBeInTheDocument();
       expect(screen.getByText("Weekly · Oct 27, 2026 – Nov 2, 2026 compared to Oct 20, 2026 – Oct 26, 2026", { selector: ".capture-period" })).toBeInTheDocument();

@@ -4,7 +4,7 @@ import { createReportDraft } from "@tention/report-domain";
 import type { ApiClient } from "@tention/api-client";
 import type { AutoCaptureService, ExecutiveSummaryAutoCaptureRequest } from "./auto-capture-service.js";
 import { getAutomaticCapturePlan } from "../report-runner/runner.js";
-import { LocalAutomaticAcceptanceRun, layoutViewportWidth } from "./LocalAutomaticAcceptanceRun.js";
+import { LocalAutomaticAcceptanceRun, layoutViewportWidth, captureTarget } from "./LocalAutomaticAcceptanceRun.js";
 import { createScreenshotSourceProof, type ReportDraft, type ScreenshotType } from "@tention/report-schema";
 
 const report = createReportDraft({
@@ -467,5 +467,16 @@ describe("runner width backstop uses Klaviyo's layout width (Windows classic scr
     expect(layoutViewportWidth({ viewportWidth: 1407, layoutViewportWidth: 1386 } as { viewportWidth: number })).toBe(1386);
     expect(layoutViewportWidth({ viewportWidth: 1394 })).toBe(1394);
     expect(layoutViewportWidth({ viewportWidth: 1394, layoutViewportWidth: Number.NaN } as { viewportWidth: number })).toBe(1394);
+  });
+});
+
+describe("weekly-v2 Previous Week overview", () => {
+  it("captures the same Business performance summary card for the previous seven days; every other section keeps the report period", () => {
+    const week = { startDate: "2026-12-01", endDate: "2026-12-07", previousStartDate: "2026-11-24", previousEndDate: "2026-11-30" };
+    expect(captureTarget("previous_period_overview", week)).toEqual({ adapterType: "overview", period: { startDate: "2026-11-24", endDate: "2026-11-30", previousStartDate: "2026-11-17", previousEndDate: "2026-11-23" } });
+    expect(captureTarget("overview", week)).toEqual({ adapterType: "overview", period: week });
+    expect(captureTarget("top_flows", week)).toEqual({ adapterType: "top_flows", period: week });
+    // Across a year boundary.
+    expect(captureTarget("previous_period_overview", { startDate: "2027-01-04", endDate: "2027-01-10", previousStartDate: "2026-12-28", previousEndDate: "2027-01-03" }).period).toEqual({ startDate: "2026-12-28", endDate: "2027-01-03", previousStartDate: "2026-12-21", previousEndDate: "2026-12-27" });
   });
 });

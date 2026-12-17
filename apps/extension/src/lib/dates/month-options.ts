@@ -1,7 +1,7 @@
 import {
   getCalendarDateInTimeZone, getMostRecentlyCompletedDay, getPreviousMonth, getReportPeriod, isCompletedMonthAtInstant, resolveWeekEnding,
 } from "@tention/report-core";
-import { formatWeeklyPeriodLabel, type ReportDraft, type ReportMonth, type ReportPeriod } from "@tention/report-schema";
+import { formatWeeklyRange, type ReportDraft, type ReportMonth, type ReportPeriod } from "@tention/report-schema";
 
 export interface MonthOption { month: ReportMonth; value: string; label: string; period: ReportPeriod }
 
@@ -63,7 +63,8 @@ type LabelledReport = Pick<ReportDraft, "reportMonth" | "period"> & Partial<Pick
 export function isWeeklyReport(report: Partial<Pick<ReportDraft, "reportType">>): boolean { return report.reportType === "weekly"; }
 /** "November 2026" for a monthly report; "Dec 7 – Dec 13, 2026" for a weekly report. */
 export function formatReportPeriodTitle(report: LabelledReport): string {
-  return isWeeklyReport(report) ? formatWeeklyPeriodLabel(report.period.startDate, report.period.endDate) : formatReportMonth(report.reportMonth);
+  // Weekly history and headings name the exact week ("Dec 1–7, 2026"), never the month bucket.
+  return isWeeklyReport(report) ? formatWeeklyRange(report.period.startDate, report.period.endDate, "short") : formatReportMonth(report.reportMonth);
 }
 export function reportTypeLabel(report: Partial<Pick<ReportDraft, "reportType">>): "Monthly" | "Weekly" { return isWeeklyReport(report) ? "Weekly" : "Monthly"; }
 

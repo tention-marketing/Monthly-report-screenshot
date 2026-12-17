@@ -27,6 +27,7 @@ export interface KlaviyoNavigationTarget {
  */
 export const klaviyoNavigationTargets: Readonly<Record<ScreenshotType, KlaviyoNavigationTarget>> = {
   overview: { label: "Executive Summary", manualInstruction: "Open the Business Review or overview screen." },
+  previous_period_overview: { label: "Overview - Previous Week", manualInstruction: "Open Klaviyo Home, set the Time period to the previous seven days (the week before this report), and capture the Business performance summary card." },
   top_campaigns: { label: "Top 5 Campaigns", manualInstruction: "Open campaign reporting." },
   top_flows: { label: "Top 5 Flows", manualInstruction: "Open Klaviyo Home, set the Time period to the report month, and capture the Top performing flows card: the first five rows, or every row when fewer than five exist. Do not click a flow name or open Flow Builder." },
   month_comparison: { label: "Month Comparison", manualInstruction: "Open the comparison view for the selected month." },

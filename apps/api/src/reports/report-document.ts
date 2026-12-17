@@ -1,16 +1,20 @@
 import { createHash } from "node:crypto";
-import type { CoverResult, ReportDraft, ReportSectionKey, ReportType, ScreenshotRecord } from "@tention/report-schema";
-import { COVER_METRICS, formatWeeklyPeriodLabel, isAcceptedCapture, reportCaptureSpecByScreenshotType, reportCover, reportTypeOf, screenshotSectionMapping } from "@tention/report-schema";
+import type { CoverResult, ReportDraft, ReportSectionKey, ReportType, ScreenshotRecord, WeeklyTemplateVersion } from "@tention/report-schema";
+import { COVER_METRICS, formatWeeklyRange, isAcceptedCapture, isLegacyWeeklyReport, LEGACY_WEEKLY_TEMPLATE_VERSION, reportCaptureSpecByScreenshotType, reportCover, reportTypeOf, screenshotSectionMapping, WEEKLY_TEMPLATE_VERSION } from "@tention/report-schema";
 import { validateReportDraft } from "@tention/report-domain";
-import { REPORT_LAYOUT_V1, REPORT_LAYOUT_VERSION, REPORT_LAYOUT_WEEKLY_V1, WEEKLY_REPORT_LAYOUT_VERSION, type ReportLayout, type ReportLayoutPage, type ReportLayoutPageKey, type ReportLayoutSize, type ReportLayoutSlotKey, type ReportLayoutVersion } from "./report-layout.js";
+import { REPORT_LAYOUT_V1, REPORT_LAYOUT_VERSION, type ReportLayout, type ReportLayoutPage, type ReportLayoutPageKey, type ReportLayoutSize, type ReportLayoutSlotKey, type ReportLayoutVersion } from "./report-layout.js";
 import type { ScreenshotStorage } from "../storage/screenshot-storage.js";
+import { buildWeeklyReportContent, weeklyFingerprintInput, WeeklyEvidenceMissingError, type WeeklyReportContent } from "./weekly/weekly-report-content.js";
+import { renderWeeklyReportHtml, WEEKLY_PDF_PAGE } from "./weekly/weekly-report-renderer.js";
+import { legacyWeeklyV1Fingerprint, LegacyWeeklyEvidenceMissingError } from "./weekly/weekly-legacy-v1.js";
 
 /** The PDF template version is the canonical layout version stored with each artifact. */
 export const REPORT_TEMPLATE_VERSION = REPORT_LAYOUT_VERSION;
-export const WEEKLY_REPORT_TEMPLATE_VERSION = WEEKLY_REPORT_LAYOUT_VERSION;
-export { REPORT_LAYOUT_V1, REPORT_LAYOUT_VERSION, REPORT_LAYOUT_WEEKLY_V1, WEEKLY_REPORT_LAYOUT_VERSION } from "./report-layout.js";
-/** Monthly reports render with the monthly template, weekly reports with the weekly one; never the other way round. */
-export function reportLayoutFor(reportType: ReportType): ReportLayout { return reportType === "weekly" ? REPORT_LAYOUT_WEEKLY_V1 : REPORT_LAYOUT_V1; }
+/** New weekly reports render with weekly-v2; weekly-v1 survives only as stored historical PDFs. */
+export const WEEKLY_REPORT_TEMPLATE_VERSION = WEEKLY_TEMPLATE_VERSION;
+export { REPORT_LAYOUT_V1, REPORT_LAYOUT_VERSION } from "./report-layout.js";
+/** Which renderer a report uses: monthly → MonthlyReportRenderer (layout v1), weekly → WeeklyReportRenderer. Never crossed. */
+export function reportRendererFor(reportType: ReportType): "monthly" | "weekly" { return reportType === "weekly" ? "weekly" : "monthly"; }
 
 export type HeadlineMetricKey = "totalRevenue" | "emailAttributedRevenue" | "campaignRevenue" | "flowRevenue";
 export interface ReportHeadlineMetric { amount: number; currency: string }
@@ -34,7 +38,13 @@ export interface ReportDocumentModel {
   coverTitle: string;
   /** Exact current and previous calendar-month ranges, kept for internal use; not shown in the client-facing header. */
   reportingPeriodLabel: string; previousComparisonPeriodLabel: string;
-  sourceFingerprint: string; templateVersion: ReportLayoutVersion; layout: ReportLayout; content: ReportDocumentContent; pages: ReportDocumentPage[];
+  sourceFingerprint: string; templateVersion: ReportLayoutVersion | WeeklyTemplateVersion;
+  /** The monthly page layout; null for weekly reports, which compose their own section registry. */
+  layout: ReportLayout | null; content: ReportDocumentContent; pages: ReportDocumentPage[];
+  /** Weekly-v2 only: the composed weekly content rendered by the weekly section registry. */
+  weekly: WeeklyReportContent | null;
+  /** Weekly-v1 only: a historical report whose stored PDF is its record. It is never re-rendered. */
+  legacyWeekly: boolean;
   /**
    * The front cover: the report's verified Business performance summary values (DOM text of its own period-verified
    * Executive Summary capture), or why they are not verified. Final generation requires `ok`.
@@ -49,23 +59,20 @@ const emptyHeadlineMetrics: ReportHeadlineMetrics = { totalRevenue: null, emailA
 const emptyContent: ReportDocumentContent = { headlineMetrics: emptyHeadlineMetrics, analysisBlocks: [], nextMonthPlan: null };
 
 export class ReportDocumentError extends Error {
-  constructor(public readonly code: "REPORT_RENDER_INPUT_INVALID" | "REPORT_SCREENSHOT_ASSET_MISSING", message: string) { super(message); this.name = "ReportDocumentError"; }
+  constructor(public readonly code: "REPORT_RENDER_INPUT_INVALID" | "REPORT_SCREENSHOT_ASSET_MISSING" | "REPORT_TEMPLATE_RETIRED", message: string) { super(message); this.name = "ReportDocumentError"; }
 }
 
 /** Builds a report from validated capture evidence plus already-approved typed content. It never derives content from screenshot pixels. */
 export async function buildReportDocumentModel(report: ReportDraft, screenshotStorage: ScreenshotStorage, now = new Date(), suppliedContent: Partial<ReportDocumentContent> = emptyContent): Promise<ReportDocumentModel> {
   const validation = validateReportDraft(report, { now });
   const reportType = reportTypeOf(report);
-  const weekly = reportType === "weekly";
-  const layout = reportLayoutFor(reportType);
-  const weekLabel = weekly ? formatWeeklyPeriodLabel(report.period.startDate, report.period.endDate) : null;
   if (validation.errors.length) throw new ReportDocumentError("REPORT_RENDER_INPUT_INVALID", "Report cannot be rendered until required approved screenshots are valid.");
+  if (reportType === "weekly") return buildWeeklyDocumentModel(report, screenshotStorage);
+  const layout = REPORT_LAYOUT_V1;
   const included = new Map<ReportSectionKey, Omit<ReportDocumentSection, "layoutSlotKey" | "title" | "preferredSize">>();
   for (const screenshot of report.screenshots) {
     const section = screenshotSectionMapping[screenshot.type];
     if (report.sections[section] === "disabled" || !isRenderable(screenshot)) continue;
-    // The weekly template has no slot for monthly-only views; they are never fetched or embedded in a weekly report.
-    if (weekly && !layout.pages.some((page) => page.slots.some((slot) => slot.sectionKey === section))) continue;
     const asset = await screenshotStorage.get(screenshot.storageKey);
     if (!asset || asset.sha256 !== screenshot.sha256 || asset.byteSize !== screenshot.byteSize) {
       if (report.sections[section] === "required") throw new ReportDocumentError("REPORT_SCREENSHOT_ASSET_MISSING", `Required ${section} screenshot asset is unavailable.`);
@@ -74,7 +81,7 @@ export async function buildReportDocumentModel(report: ReportDraft, screenshotSt
     // Rolling provider views (e.g. Deliverability Score) are not calendar-month data; say so beside the image.
     const growth = screenshot.type === "email_subscriber_growth" ? screenshot.sourceProof?.subscriberGrowth : undefined;
     const periodNote = reportCaptureSpecByScreenshotType[screenshot.type].datePolicy === "ROLLING_30_DAY"
-      ? `Klaviyo rolling last-30-days view as of ${formatInstant(screenshot.capturedAt, report.client.timezone)}; not limited to ${weekLabel ?? formatMonth(report.reportMonth.year, report.reportMonth.month)}.`
+      ? `Klaviyo rolling last-30-days view as of ${formatInstant(screenshot.capturedAt, report.client.timezone)}; not limited to ${formatMonth(report.reportMonth.year, report.reportMonth.month)}.`
       // Section 10 states its exact month and the exact counts its adapter read from the page (never from pixels).
       : growth ? `${formatRange(report.period.startDate, report.period.endDate)} · Email subscribers ${formatCount(growth.emailSubscribers)} · New subscribers ${formatCount(growth.newSubscribers)} · Exclusions ${formatCount(growth.exclusions)}`
       : null;
@@ -101,42 +108,45 @@ export async function buildReportDocumentModel(report: ReportDraft, screenshotSt
   // headerRevision 2: the client-facing header shows "Reporting Period: <Month Year>"; coverRevision 1 adds the verified
   // front cover. Earlier artifacts are superseded; the cover values and currency are part of the fingerprint.
   const coverFingerprint = cover.ok ? { currency: cover.cover.currency, values: COVER_METRICS.map(({ key }) => cover.cover.metrics[key].amount), screenshotId: cover.cover.screenshotId } : null;
-  // Monthly: exactly the pre-weekly fingerprint input, so existing monthly PDFs stay current. Weekly adds its type.
-  const sourceFingerprint = weekly
-    ? fingerprint({ reportType, reportId: report.id, client: { id: report.client.id, name: report.client.name }, period: report.period, sections: sectionFingerprint, content, layoutVersion: layout.version, coverRevision: 1, cover: coverFingerprint })
-    : fingerprint({ reportId: report.id, client: { id: report.client.id, name: report.client.name }, reportMonth: report.reportMonth, period: report.period, sections: sectionFingerprint, content, layoutVersion: REPORT_LAYOUT_VERSION, headerRevision: 2, coverRevision: 2, cover: coverFingerprint });
-  if (weekly) {
-    return { reportType, reportId: report.id, clientName: report.client.name, reportMonthLabel: weekLabel!, reportTitle: "Weekly Performance Report", reportingPeriodHeading: `Reporting Period: ${weekLabel}`, coverTitle: "Weekly Performance Report", reportingPeriodLabel: weekLabel!, previousComparisonPeriodLabel: formatWeeklyPeriodLabel(report.period.previousStartDate, report.period.previousEndDate), sourceFingerprint, templateVersion: layout.version, layout, content, pages, cover };
-  }
+  // Monthly: exactly the pre-weekly fingerprint input, so existing monthly PDFs stay current.
+  const sourceFingerprint = fingerprint({ reportId: report.id, client: { id: report.client.id, name: report.client.name }, reportMonth: report.reportMonth, period: report.period, sections: sectionFingerprint, content, layoutVersion: REPORT_LAYOUT_VERSION, headerRevision: 2, coverRevision: 2, cover: coverFingerprint });
   const reportMonthLabel = formatMonth(report.reportMonth.year, report.reportMonth.month);
-  return { reportType, reportId: report.id, clientName: report.client.name, reportMonthLabel, reportTitle: "Performance Report", reportingPeriodHeading: `Reporting Period: ${reportMonthLabel}`, coverTitle: `Performance Report — ${formatCoverRange(report.period.startDate, report.period.endDate)}`, reportingPeriodLabel: formatRange(report.period.startDate, report.period.endDate), previousComparisonPeriodLabel: formatRange(report.period.previousStartDate, report.period.previousEndDate), sourceFingerprint, templateVersion: REPORT_TEMPLATE_VERSION, layout: REPORT_LAYOUT_V1, content, pages, cover };
+  return { reportType, reportId: report.id, clientName: report.client.name, reportMonthLabel, reportTitle: "Performance Report", reportingPeriodHeading: `Reporting Period: ${reportMonthLabel}`, coverTitle: `Performance Report — ${formatCoverRange(report.period.startDate, report.period.endDate)}`, reportingPeriodLabel: formatRange(report.period.startDate, report.period.endDate), previousComparisonPeriodLabel: formatRange(report.period.previousStartDate, report.period.previousEndDate), sourceFingerprint, templateVersion: REPORT_TEMPLATE_VERSION, layout: REPORT_LAYOUT_V1, content, pages, cover, weekly: null, legacyWeekly: false };
 }
+
+/**
+ * Weekly reports. Weekly-v2 composes its own content from the weekly capture contract. A historical weekly-v1 report
+ * only reproduces the fingerprint its stored PDF was saved under, so that PDF keeps opening; it has no renderer.
+ */
+async function buildWeeklyDocumentModel(report: ReportDraft, screenshotStorage: ScreenshotStorage): Promise<ReportDocumentModel> {
+  const periodLabel = formatWeeklyRange(report.period.startDate, report.period.endDate);
+  const previousLabel = formatWeeklyRange(report.period.previousStartDate, report.period.previousEndDate);
+  const base = { reportType: "weekly" as const, reportId: report.id, clientName: report.client.name, reportMonthLabel: periodLabel, reportTitle: "Weekly Performance Report", reportingPeriodHeading: `Weekly Performance Report, ${periodLabel}`, coverTitle: `Weekly Performance Report, ${periodLabel}`, reportingPeriodLabel: periodLabel, previousComparisonPeriodLabel: previousLabel, layout: null, content: emptyContent, pages: [], cover: reportCover(report) };
+  try {
+    if (isLegacyWeeklyReport(report)) {
+      return { ...base, sourceFingerprint: await legacyWeeklyV1Fingerprint(report, screenshotStorage), templateVersion: LEGACY_WEEKLY_TEMPLATE_VERSION, weekly: null, legacyWeekly: true };
+    }
+    const weekly = await buildWeeklyReportContent(report, screenshotStorage);
+    return { ...base, sourceFingerprint: fingerprint(weeklyFingerprintInput(report, weekly)), templateVersion: weekly.templateVersion, weekly, legacyWeekly: false };
+  } catch (error) {
+    if (error instanceof WeeklyEvidenceMissingError || error instanceof LegacyWeeklyEvidenceMissingError) throw new ReportDocumentError("REPORT_SCREENSHOT_ASSET_MISSING", error.message);
+    throw error;
+  }
+}
+
+/** The Chromium page a report prints on: weekly-v2 on US Letter portrait; monthly keeps the renderer's default (A4 landscape). */
+export function pdfPageFor(model: ReportDocumentModel): typeof WEEKLY_PDF_PAGE | undefined { return model.weekly ? WEEKLY_PDF_PAGE : undefined; }
 
 /**
  * Front cover (page 1, unnumbered): client, title, report month, then the four verified revenue values as native text.
  * No screenshot, no day-level date range, no comparison period. Unverified values are never printed as numbers.
  */
 export function renderCoverHtml(model: ReportDocumentModel): string {
-  if (model.reportType === "weekly") return renderWeeklyCoverHtml(model);
   const values = model.cover.ok
     ? COVER_METRICS.map(({ key, label }) => `<p class="cover-metric">${escape(label)}: <strong>${escape(model.cover.ok ? model.cover.cover.metrics[key].formatted : "")}</strong></p>`).join("")
     : COVER_METRICS.map(({ label }) => `<p class="cover-metric unverified">${escape(label)}: <strong>Not verified</strong></p>`).join("");
   return `<section class="report-page cover-page" data-cover="${model.cover.ok ? "verified" : "unverified"}"><div class="cover">`
     + `<div class="cover-top"><h1 class="cover-client">${escape(model.clientName)}</h1><p class="cover-title">${escape(model.coverTitle)}</p></div>`
-    + `<div class="cover-metrics">${values}</div></div></section>`;
-}
-
-/**
- * Weekly front cover: WEEKLY PERFORMANCE REPORT, the client, the exact week and the exact previous week, then the same
- * four verified Business performance summary values. Unverified values are never printed as numbers.
- */
-function renderWeeklyCoverHtml(model: ReportDocumentModel): string {
-  const values = COVER_METRICS.map(({ key, label }) => model.cover.ok
-    ? `<p class="cover-metric">${escape(label)}: <strong>${escape(model.cover.cover.metrics[key].formatted)}</strong></p>`
-    : `<p class="cover-metric unverified">${escape(label)}: <strong>Not verified</strong></p>`).join("");
-  return `<section class="report-page cover-page cover-weekly" data-cover="${model.cover.ok ? "verified" : "unverified"}" data-report-type="weekly"><div class="cover">`
-    + `<div class="cover-top"><div><p class="cover-kicker">WEEKLY PERFORMANCE REPORT</p><h1 class="cover-client">${escape(model.clientName)}</h1></div>`
-    + `<div class="cover-periods"><p><span>Period</span><strong>${escape(model.reportingPeriodLabel)}</strong></p><p><span>Previous Period</span><strong>${escape(model.previousComparisonPeriodLabel)}</strong></p></div></div>`
     + `<div class="cover-metrics">${values}</div></div></section>`;
 }
 
@@ -149,6 +159,7 @@ export function formatCoverRange(start: string, end: string): string {
 }
 
 export function renderReportHtml(model: ReportDocumentModel): string {
+  if (model.reportType === "weekly") return renderWeeklyDocument(model);
   const context = `<div class="context"><span>${escape(model.clientName)}</span><span>${escape(model.reportMonthLabel)}</span></div>`;
   const pages = model.pages.map((page, index) => {
     const isSummary = page.key === "summary";
@@ -162,8 +173,13 @@ export function renderReportHtml(model: ReportDocumentModel): string {
       <footer>${context}<span>Page ${page.canonicalPage}</span></footer>
     </section>`;
   }).join("\n");
-  if (model.reportType === "weekly") return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escape(model.clientName)} ${escape(model.reportMonthLabel)} Weekly Report</title><style>${REPORT_CSS}${WEEKLY_CSS}</style></head><body data-report-layout="${model.layout.version}" data-report-type="weekly">${renderCoverHtml(model)}\n${pages}</body></html>`;
   return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escape(model.clientName)} ${escape(model.reportMonthLabel)} Monthly Report</title><style>${REPORT_CSS}</style></head><body data-report-layout="${REPORT_LAYOUT_VERSION}">${renderCoverHtml(model)}\n${pages}</body></html>`;
+}
+
+/** WeeklyReportRenderer for weekly-v2. A weekly-v1 report is history: its stored PDF is served, it is never re-rendered. */
+function renderWeeklyDocument(model: ReportDocumentModel): string {
+  if (!model.weekly) throw new ReportDocumentError("REPORT_TEMPLATE_RETIRED", "This weekly report was generated with the retired weekly-v1 format. Its stored PDF is kept unchanged; open the PDF instead.");
+  return renderWeeklyReportHtml(model.weekly);
 }
 
 function renderSection(section: ReportDocumentSection): string { return `<article class="visual size-${section.preferredSize}" data-layout-slot="${section.layoutSlotKey}"><h2>${escape(section.title)}</h2><div class="image-frame"><img src="${section.imageDataUrl}" width="${section.width}" height="${section.height}" alt="${escape(section.title)} approved report screenshot" /></div>${section.periodNote ? `<p class="period-note">${escape(section.periodNote)}</p>` : ""}</article>`; }
@@ -172,7 +188,6 @@ function renderHeadlineMetrics(metrics: ReportHeadlineMetrics): string {
   return rows.length ? `<section class="headline-metrics" data-layout-slot="headline_metrics">${rows.join("")}</section>` : "";
 }
 function renderAnalysis(blocks: readonly ReportAnalysisBlock[]): string { return `<section class="analysis" data-layout-slot="analysis"><h2>Analysis</h2>${blocks.map((block) => `<article class="analysis-block">${block.heading ? `<h3>${escape(block.heading)}</h3>` : ""}${block.paragraphs.map((paragraph) => `<p>${escape(paragraph)}</p>`).join("")}</article>`).join("")}</section>`; }
-const WEEKLY_CSS = `.cover-kicker{margin:0 0 3mm;color:#1e6148;font-size:11pt;font-weight:800;letter-spacing:.16em}.cover-periods{display:flex;flex-direction:column;gap:3mm;text-align:right}.cover-periods p{margin:0}.cover-periods span{display:block;color:#647068;font-size:8pt;font-weight:700;letter-spacing:.08em;text-transform:uppercase}.cover-periods strong{color:#172026;font-size:13pt;white-space:nowrap}.page-deliverability_and_growth .size-half .image-frame{min-height:105mm}`;
 function renderNextMonthPlan(plan: ReportNextMonthPlan): string { return `<section class="next-month-plan" data-layout-slot="next_month_plan"><h2>Next Month's Plan</h2><p>${escape(plan.body)}</p></section>`; }
 function normalizeContent(content: Partial<ReportDocumentContent>): ReportDocumentContent {
   const headlineMetrics = (Object.keys(emptyHeadlineMetrics) as HeadlineMetricKey[]).reduce<MutableHeadlineMetrics>((normalized, key) => {

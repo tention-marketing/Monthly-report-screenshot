@@ -96,6 +96,13 @@ export function createApiClient(options: ApiClientOptions) {
     },
     /** Local development: explicitly adds Section 10 (Subscriber Growth) to an existing draft. */
     /** Applies the client's saved, verified profile currency to this report; only its currency may change. */
+    /** Weekly-v2 only: sets (or, with blank text, clears) the optional Next week's Plan before generation. */
+    async saveWeeklyPlan(before: ReportDraft, nextWeekPlan: string): Promise<ReportDraft> {
+      const report = reportDraftSchema.parse(await requestJson(request, `${baseUrl}/api/v1/report-drafts/${encodeURIComponent(before.id)}/weekly-plan`, jsonRequest("PUT", { expectedVersion: before.version, nextWeekPlan: nextWeekPlan.trim() ? nextWeekPlan : null })));
+      // Only the plan may change: same report, same evidence, same status.
+      if (report.id !== before.id || report.status !== before.status || JSON.stringify(report.screenshots) !== JSON.stringify(before.screenshots)) throw new ApiError("WEEKLY_PLAN_ACK_MISMATCH", "The backend did not confirm a plan-only update of this weekly report.", 200);
+      return report;
+    },
     async applyClientProfileCurrency(id: string, before: ReportDraft): Promise<ReportDraft> {
       const report = reportDraftSchema.parse(await requestJson(request, `${baseUrl}/api/v1/report-drafts/${encodeURIComponent(id)}/client-currency`, jsonRequest("POST", { expectedVersion: before.version })));
       const sameEvidence = JSON.stringify(report.screenshots) === JSON.stringify(before.screenshots) && JSON.stringify(report.reportMonth) === JSON.stringify(before.reportMonth) && report.status === before.status;

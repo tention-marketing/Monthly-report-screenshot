@@ -1,6 +1,6 @@
 import type { FastifyPluginAsync } from "fastify";
 import { z } from "zod";
-import { createScreenshotSourceProof, matchesReportCaptureSpec, REPORT_CAPTURE_SPEC_V1, TOP_CAMPAIGNS_LIMIT, TOP_FLOWS_LIMIT, screenshotRecordSchema, screenshotTypeSchema, type ScreenshotType } from "@tention/report-schema";
+import { ALL_AUTOMATIC_RUN_SECTIONS, automaticRunSectionsFor, MONTHLY_AUTOMATIC_RUN_SECTIONS, reportTypeOf, type ReportDraft, createScreenshotSourceProof, matchesReportCaptureSpec, reportCaptureSpecByScreenshotType, TOP_CAMPAIGNS_LIMIT, TOP_FLOWS_LIMIT, screenshotRecordSchema, screenshotTypeSchema, type ScreenshotType } from "@tention/report-schema";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -85,6 +85,8 @@ export const localDevelopmentRoutes: FastifyPluginAsync<RouteOptions> = async (a
       const directory = automaticRunDirectory(options.repositoryRoot, input.runId);
       await mkdir(join(directory, "sections"), { recursive: true });
       if (input.mode === "resume" && !input.plannedSections?.length) return reply.code(400).send({ error: "INVALID_AUTOMATIC_RUN", message: "A resume run must list its planned sections." });
+      const supported = automaticRunSectionsFor(report);
+      if (input.plannedSections?.some((section) => !supported.includes(section))) return reply.code(400).send({ error: "INVALID_AUTOMATIC_RUN_SECTION", message: `A ${reportTypeOf(report)} report's automatic run does not include: ${input.plannedSections.filter((section) => !supported.includes(section)).join(", ")}.` });
       const run = { kind: "tention_local_automatic_capture", runId: input.runId, extensionBuild: input.extensionBuild ?? null, mode: input.mode ?? "full", ...(input.mode === "resume" ? { plannedSections: input.plannedSections } : {}), reportId: report.id, clientId: report.client.id, clientName: report.client.name, timezone: report.client.timezone, reportMonth: report.reportMonth, period: report.period, status: "running", startedAt: input.startedAt, finishedAt: null, durationMs: null, currentStep: null, sections: [] };
       await writeFile(join(directory, "results.json"), `${JSON.stringify(run, null, 2)}\n`, { flag: "wx" });
       return reply.code(201).send(run);
@@ -96,10 +98,14 @@ export const localDevelopmentRoutes: FastifyPluginAsync<RouteOptions> = async (a
       const input = autoRunSection.parse(request.body);
       const file = automaticRunFile(options.repositoryRoot, request.params.runId);
       const run = await readAutomaticRun(file, request.params.runId);
+      // The section must belong to this run's report contract (weekly-v2's Previous Week is never a Monthly section).
+      const runReport = await options.repository.getById(run.reportId);
+      if (!sectionInRunContract(runReport, request.params.section)) return reply.code(400).send({ error: "INVALID_AUTOMATIC_RUN_SECTION", message: "Section is not part of the supported automatic run." });
       const prior = run.sections.find((item: { section: string }) => item.section === request.params.section) as { evidence?: any; evidenceByAttempt?: any[]; attempts?: unknown[] } | undefined;
       if (input.status === "pass") {
-        const report = await options.repository.getById(run.reportId);
-        const spec = REPORT_CAPTURE_SPEC_V1.find((item) => item.screenshotType === request.params.section);
+        const report = runReport;
+        // Monthly sections resolve to their unchanged Monthly specification; weekly-v2 sections to theirs.
+        const spec = reportCaptureSpecByScreenshotType[request.params.section as ScreenshotType];
         const expectedPeriod = report ? createScreenshotSourceProof(request.params.section as ScreenshotType, report.period).expectedPeriod : null;
         const observedPeriodProof = input.diagnostics?.observedPeriodProof as Record<string, unknown> | undefined;
         const attemptEvidence = prior?.evidenceByAttempt?.find((evidence) => evidence.attemptNumber === input.attemptNumber && evidence.kind === "capture");
@@ -118,6 +124,7 @@ export const localDevelopmentRoutes: FastifyPluginAsync<RouteOptions> = async (a
             && (request.params.section !== "month_comparison" || (input.expectedPeriod?.comparisonStartDate === expectedPeriod.comparisonStartDate && input.expectedPeriod?.comparisonEndDate === expectedPeriod.comparisonEndDate
               && observedPeriodProof?.comparisonStartDate === expectedPeriod.comparisonStartDate && observedPeriodProof?.comparisonEndDate === expectedPeriod.comparisonEndDate)));
         if (!report || report.id !== run.reportId || report.client.id !== run.clientId || report.reportMonth.year !== run.reportMonth.year || report.reportMonth.month !== run.reportMonth.month
+          || (reportTypeOf(report) === "weekly" && JSON.stringify(report.period) !== JSON.stringify(run.period))
           || !spec || input.expectedSourceIdentity !== spec.sourceIdentity || input.observedSourceIdentity !== spec.sourceIdentity
           || input.sourceProofResult !== "PASS" || input.screenshotResult !== "fresh_semantic_crop_saved"
           || !input.sha256 || !evidence || evidence.sha256 !== input.sha256
@@ -147,6 +154,7 @@ export const localDevelopmentRoutes: FastifyPluginAsync<RouteOptions> = async (a
       const directory = automaticRunDirectory(options.repositoryRoot, runId);
       const file = join(directory, "results.json");
       const run = await readAutomaticRun(file, runId);
+      if (!sectionInRunContract(await options.repository.getById(run.reportId), section)) return reply.code(400).send({ error: "INVALID_AUTOMATIC_RUN_EVIDENCE_TARGET", message: "Diagnostic evidence target is invalid." });
       const fileName = `${section}-attempt-${attemptNumber}-${kind}.png`;
       await writeFile(join(directory, "sections", fileName), bytes);
       const hash = createHash("sha256").update(bytes).digest("hex");
@@ -325,8 +333,12 @@ function safeReviewFileLabel(value: string): string {
 }
 
 
-const automaticSections = new Set(["overview", "top_campaigns", "top_flows", "month_comparison", "campaign_performance", "campaign_metrics", "flow_performance", "flow_metrics", "deliverability", "email_subscriber_growth"]);
-function isAutomaticSection(value: string): boolean { return automaticSections.has(value); }
+/** Supported by some report type's automatic run (shared contract in @tention/report-schema). */
+function isAutomaticSection(value: string): boolean { return (ALL_AUTOMATIC_RUN_SECTIONS as readonly string[]).includes(value); }
+/** Supported by this run's report; a run whose report is gone keeps the Monthly contract, as before. */
+function sectionInRunContract(report: ReportDraft | null, section: string): boolean {
+  return (report ? automaticRunSectionsFor(report) : MONTHLY_AUTOMATIC_RUN_SECTIONS as readonly string[]).includes(section as ScreenshotType);
+}
 function automaticRunDirectory(root: string, runId: string): string {
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(runId)) throw new Error("Diagnostic run ID is invalid.");
   return join(root, "output", "extension-automatic-acceptance", runId);

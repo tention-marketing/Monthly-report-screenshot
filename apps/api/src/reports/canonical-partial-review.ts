@@ -98,7 +98,7 @@ export async function renderCanonicalPartialReview(options: {
     reportLifecycle: { persisted: true, status: draft.status, version: draft.version, transitionedToGenerated: false },
     captureReview: { automaticCaptureCount: captures.length, pendingReviewCount, approvedCount: captures.length - pendingReviewCount, previewOnlyApprovalOverride: captures.some(({ captureOrigin, approved }) => captureOrigin === "live_acceptance_import" && !approved) },
     sourceAcceptance: { directory: runDiagnostic?.directory ?? null, runId: runDiagnostic?.runId ?? null, verifiedCaptureTypes: captures.map(({ type }) => type), hashesDistinct: true, topCampaignRows: 3, topFlowRows: 5 },
-    pdf: { path: pdfPath, fileName: `${safeFileLabel(draft.client.name)}-${monthSlug}-Performance-Review.pdf`, storageKey, sourceFingerprint: model.sourceFingerprint, htmlSha256, byteSize: pdf.byteLength, sha256: storedArtifact.sha256, templateVersion: model.templateVersion, layoutVersion: model.layout.version, physicalPageCount: pageQa.pageCount, pageQa },
+    pdf: { path: pdfPath, fileName: `${safeFileLabel(draft.client.name)}-${monthSlug}-Performance-Review.pdf`, storageKey, sourceFingerprint: model.sourceFingerprint, htmlSha256, byteSize: pdf.byteLength, sha256: storedArtifact.sha256, templateVersion: model.templateVersion, layoutVersion: model.templateVersion, physicalPageCount: pageQa.pageCount, pageQa },
     includedSections: captures.map(({ type }) => type),
     missingSections,
     headlineMetrics: model.content.headlineMetrics,

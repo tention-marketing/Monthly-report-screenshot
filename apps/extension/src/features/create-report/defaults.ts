@@ -1,4 +1,4 @@
-import type { SectionConfiguration } from "@tention/report-schema";
+import { WEEKLY_SECTION_CONFIGURATION, type SectionConfiguration } from "@tention/report-schema";
 
 export const DEFAULT_DRAFT_SECTION_CONFIGURATION: Readonly<SectionConfiguration> = {
   executive_summary: "required",
@@ -20,27 +20,12 @@ export const DEFAULT_DRAFT_SECTION_CONFIGURATION: Readonly<SectionConfiguration>
 };
 
 /**
- * Weekly reports: the automatic Klaviyo sections that can be filtered to an exact seven-day range, plus Deliverability
- * (Klaviyo's rolling 30-day view, labelled as such) and Subscriber Growth. Sign-up forms, welcome flow and customer
- * split are manual, rolling or static views with no weekly meaning, so they are not part of a weekly report.
+ * Weekly reports use the weekly-v2 contract (Weekly Summary, Overview previous + current week, Top Campaigns, Top Flows,
+ * optional Next week's Plan). The backend stores exactly this contract on every new weekly report; Monthly's sections and
+ * a client's monthly section choices never apply to weekly reports.
  */
-export const WEEKLY_DRAFT_SECTION_CONFIGURATION: Readonly<SectionConfiguration> = {
-  executive_summary: "required",
-  top_campaigns: "required",
-  top_flows: "required",
-  month_comparison: "required",
-  campaign_performance: "required",
-  flow_performance: "required",
-  deliverability: "required",
-  campaign_metrics: "required",
-  flow_metrics: "required",
-  analysis: "optional",
-  email_subscriber_growth: "required",
-};
+export const WEEKLY_DRAFT_SECTION_CONFIGURATION: Readonly<SectionConfiguration> = WEEKLY_SECTION_CONFIGURATION;
 
-/** A client's saved section choices apply to weekly reports only for sections a weekly report has. */
-export function weeklySectionsFor(profileSections: SectionConfiguration | null | undefined): SectionConfiguration {
-  const weekly: SectionConfiguration = { ...WEEKLY_DRAFT_SECTION_CONFIGURATION };
-  for (const [key, value] of Object.entries(profileSections ?? {})) if (key in weekly) weekly[key] = value;
-  return weekly;
+export function weeklySectionsFor(_profileSections?: SectionConfiguration | null): SectionConfiguration {
+  return { ...WEEKLY_SECTION_CONFIGURATION };
 }

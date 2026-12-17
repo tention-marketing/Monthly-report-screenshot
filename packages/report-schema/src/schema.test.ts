@@ -20,7 +20,8 @@ describe("shared report schemas", () => {
   it("defines stable section requirements", () => expect(sectionRequirementSchema.options).toEqual(["required", "optional", "disabled"]));
   it("supports per-report partial section configuration", () => {
     expect(sectionConfigurationSchema.parse({ executive_summary: "required", analysis: "disabled" })).toEqual({ executive_summary: "required", analysis: "disabled" });
-    expect(reportSectionKeySchema.options).toHaveLength(16);
+    // 16 monthly-era keys plus weekly-v2's previous_period_overview and next_week_plan.
+    expect(reportSectionKeySchema.options).toHaveLength(18);
   });
   it("locks the current capture specification to the twelve canonical sections plus additive Section 10, with stable wire types", () => {
     expect(REPORT_CAPTURE_SPEC_V1).toHaveLength(13);

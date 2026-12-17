@@ -43,6 +43,20 @@ export function formatWeeklyPeriodLabel(startDate: string, endDate: string): str
   return startDate.slice(0, 4) === endDate.slice(0, 4) ? `${format(startDate, false)} – ${format(endDate, true)}` : `${format(startDate, true)} – ${format(endDate, true)}`;
 }
 
+/**
+ * Weekly-v2 range wording, one rule everywhere: the month is named once when both days share it ("December 1–7, 2026",
+ * "Dec 1–7, 2026"), both months when the week crosses a month ("November 30 – December 6, 2026"), and both years when it
+ * crosses a year ("December 28, 2026 – January 3, 2027"). Calendar dates only: never shifted through a machine timezone.
+ */
+export function formatWeeklyRange(startDate: string, endDate: string, style: "long" | "short" = "long"): string {
+  const month = (iso: string) => new Intl.DateTimeFormat("en-US", { month: style, timeZone: "UTC" }).format(new Date(`${iso}T00:00:00Z`));
+  const day = (iso: string) => Number(iso.slice(8, 10));
+  const [fromYear, toYear] = [startDate.slice(0, 4), endDate.slice(0, 4)];
+  if (fromYear !== toYear) return `${month(startDate)} ${day(startDate)}, ${fromYear} – ${month(endDate)} ${day(endDate)}, ${toYear}`;
+  if (startDate.slice(0, 7) === endDate.slice(0, 7)) return `${month(startDate)} ${day(startDate)}–${day(endDate)}, ${toYear}`;
+  return `${month(startDate)} ${day(startDate)} – ${month(endDate)} ${day(endDate)}, ${toYear}`;
+}
+
 /** The conversion metric a report was calculated with: display label plus the account-specific Klaviyo metric ID. */
 export const conversionMetricSnapshotSchema = z.object({
   label: z.string().trim().min(1),
@@ -83,12 +97,14 @@ export const screenshotTypeSchema = z.enum([
   "campaign_performance", "flow_performance", "signup_form", "welcome_flow",
   "customer_split", "deliverability", "campaign_metrics", "flow_metrics", "list_growth",
   "email_subscriber_growth",
+  // Weekly-v2 only: the Business performance summary for the previous seven days (the same Klaviyo Home card).
+  "previous_period_overview",
 ]);
 export type ScreenshotType = z.infer<typeof screenshotTypeSchema>;
 
 export const reportCaptureSectionKeySchema = z.enum([
   "executive_summary", "month_comparison", "top_campaigns", "top_flows", "campaign_performance", "campaign_metrics", "flow_performance", "flow_metrics", "signup_form_performance", "welcome_flow_performance", "customer_split", "deliverability", "list_growth",
-  "email_subscriber_growth",
+  "email_subscriber_growth", "previous_period_overview",
 ]);
 export type ReportCaptureSectionKey = z.infer<typeof reportCaptureSectionKeySchema>;
 export const REPORT_CAPTURE_SPEC_VERSION = "1" as const;
@@ -96,7 +112,8 @@ export const REPORT_CAPTURE_SPEC_VERSION = "1" as const;
 export const TOP_CAMPAIGNS_LIMIT = 5;
 /** Top Flows shows min(5, usable flows); never padded. */
 export const TOP_FLOWS_LIMIT = 5;
-export const captureDatePolicySchema = z.enum(["EXACT_MONTH", "PREVIOUS_MONTH_COMPARISON", "ROLLING_30_DAY", "STATIC_ENTITY_VIEW"]);
+/** PREVIOUS_PERIOD: the capture shows exactly the report's comparison period (weekly-v2 Previous Week overview). */
+export const captureDatePolicySchema = z.enum(["EXACT_MONTH", "PREVIOUS_MONTH_COMPARISON", "ROLLING_30_DAY", "STATIC_ENTITY_VIEW", "PREVIOUS_PERIOD"]);
 export type CaptureDatePolicy = z.infer<typeof captureDatePolicySchema>;
 export const capturePeriodProofSchema = z.object({ startDate: isoDateSchema, endDate: isoDateSchema, comparisonStartDate: isoDateSchema.optional(), comparisonEndDate: isoDateSchema.optional() });
 export type CapturePeriodProof = z.infer<typeof capturePeriodProofSchema>;
@@ -128,6 +145,12 @@ export const businessPerformanceEvidenceSchema = z.object({
   flowRevenue: renderedMoneySchema,
   /** The period text painted on the card itself when the values were read. */
   visiblePeriodText: z.string().min(1).max(120),
+  /**
+   * Klaviyo's own printed share of attributed revenue beside Campaigns / Flows ("43.78%"), as displayed text. Read for
+   * weekly reports only (weekly-v2 summary); absent on monthly proofs and on captures made before weekly-v2.
+   */
+  campaignRevenueShare: z.string().min(1).max(12).nullable().optional(),
+  flowRevenueShare: z.string().min(1).max(12).nullable().optional(),
 }).strict();
 export type BusinessPerformanceEvidence = z.infer<typeof businessPerformanceEvidenceSchema>;
 export const screenshotSourceProofSchema = z.object({
@@ -187,15 +210,26 @@ export const REPORT_CAPTURE_SPEC_V1: readonly ReportCaptureSpec[] = [
 const LEGACY_LIST_GROWTH_CAPTURE_SPEC: ReportCaptureSpec = {
   key: "list_growth", screenshotType: "list_growth", title: "List Growth", sourceFamily: "list", semanticCard: "configured-primary-list", semanticTab: "growth", datePolicy: "EXACT_MONTH", sourceIdentity: "list|configured-primary-list|growth", defaultRequirement: "optional", navigationMode: "configured_entity", automationStatus: "deferred", sourceUrlKey: "listGrowthUrl",
 };
+/**
+ * Weekly-v2 captures that are not part of the monthly specification. Kept out of REPORT_CAPTURE_SPEC_V1 so the monthly
+ * capture contract, client readiness rows and automatic section list never see them.
+ */
+export const WEEKLY_CAPTURE_SPEC_V2: readonly ReportCaptureSpec[] = [
+  { key: "previous_period_overview", screenshotType: "previous_period_overview", title: "Overview - Previous Week", sourceFamily: "klaviyo-home", semanticCard: "business-performance-summary", semanticTab: "previous-period", datePolicy: "PREVIOUS_PERIOD", sourceIdentity: "klaviyo-home|business-performance-summary|previous-period", defaultRequirement: "required", navigationMode: "direct_configured_url", automationStatus: "auto", sourceUrlKey: "overviewUrl", reportOptIn: true },
+] as const;
 export const reportCaptureSpecByScreenshotType: Readonly<Record<ScreenshotType, ReportCaptureSpec>> = {
   ...Object.fromEntries(REPORT_CAPTURE_SPEC_V1.map((spec) => [spec.screenshotType, spec])),
+  ...Object.fromEntries(WEEKLY_CAPTURE_SPEC_V2.map((spec) => [spec.screenshotType, spec])),
   list_growth: LEGACY_LIST_GROWTH_CAPTURE_SPEC,
 } as Record<ScreenshotType, ReportCaptureSpec>;
+/** The Business performance summary captures: their proof may carry the card's DOM values. */
+export function isBusinessPerformanceType(type: ScreenshotType): boolean { return type === "overview" || type === "previous_period_overview"; }
 export function createScreenshotSourceProof(type: ScreenshotType, period: ReportPeriod, listing?: { scope: "all_forms" | "email_welcome_flows"; entities?: Array<{ id: string; name: string; channel: "email" }> }, campaigns: ScreenshotSourceProof["campaigns"] = null, subscriberGrowth: SubscriberGrowthEvidence | null = null, businessPerformance: BusinessPerformanceEvidence | null = null): ScreenshotSourceProof {
   const spec = reportCaptureSpecByScreenshotType[type];
   const expectedPeriod = spec.datePolicy === "EXACT_MONTH" ? { startDate: period.startDate, endDate: period.endDate }
-    : spec.datePolicy === "PREVIOUS_MONTH_COMPARISON" ? { startDate: period.startDate, endDate: period.endDate, comparisonStartDate: period.previousStartDate, comparisonEndDate: period.previousEndDate } : null;
-  return { captureSpecVersion: REPORT_CAPTURE_SPEC_VERSION, sectionKey: spec.key, sourceFamily: spec.sourceFamily, semanticCard: spec.semanticCard, semanticTab: spec.semanticTab, sourceIdentity: spec.sourceIdentity, datePolicy: spec.datePolicy, expectedPeriod, observedPeriod: expectedPeriod, configuredEntityId: null, configuredEntityName: null, listingScope: listing?.scope ?? null, configuredEntities: listing?.entities ?? [], semanticEvidence: type === "deliverability" ? ["deliverability-score", "based-on-last-30-days", "score-gauge", "rate-table"] : [], campaigns: type === "top_campaigns" ? campaigns : null, ...(type === "email_subscriber_growth" && subscriberGrowth ? { subscriberGrowth } : {}), ...(type === "overview" && businessPerformance ? { businessPerformance } : {}) };
+    : spec.datePolicy === "PREVIOUS_MONTH_COMPARISON" ? { startDate: period.startDate, endDate: period.endDate, comparisonStartDate: period.previousStartDate, comparisonEndDate: period.previousEndDate }
+      : spec.datePolicy === "PREVIOUS_PERIOD" ? { startDate: period.previousStartDate, endDate: period.previousEndDate } : null;
+  return { captureSpecVersion: REPORT_CAPTURE_SPEC_VERSION, sectionKey: spec.key, sourceFamily: spec.sourceFamily, semanticCard: spec.semanticCard, semanticTab: spec.semanticTab, sourceIdentity: spec.sourceIdentity, datePolicy: spec.datePolicy, expectedPeriod, observedPeriod: expectedPeriod, configuredEntityId: null, configuredEntityName: null, listingScope: listing?.scope ?? null, configuredEntities: listing?.entities ?? [], semanticEvidence: type === "deliverability" ? ["deliverability-score", "based-on-last-30-days", "score-gauge", "rate-table"] : [], campaigns: type === "top_campaigns" ? campaigns : null, ...(type === "email_subscriber_growth" && subscriberGrowth ? { subscriberGrowth } : {}), ...(isBusinessPerformanceType(type) && businessPerformance ? { businessPerformance } : {}) };
 }
 export function matchesReportCaptureSpec(type: ScreenshotType, proof: ScreenshotSourceProof | null | undefined): boolean {
   const spec = reportCaptureSpecByScreenshotType[type];
@@ -206,8 +240,9 @@ export function matchesReportCaptureSpec(type: ScreenshotType, proof: Screenshot
   const deliverabilityEvidenceMatches = type !== "deliverability" || deliverabilityEvidence.every((item) => proof?.semanticEvidence.includes(item));
   // Subscriber Growth evidence belongs to Section 10 alone: required there, and never carried by another section's proof.
   const subscriberGrowthEvidenceMatches = type === "email_subscriber_growth" ? subscriberGrowthEvidenceSchema.safeParse(proof?.subscriberGrowth).success : proof?.subscriberGrowth === undefined;
-  // Business performance values belong to the Executive Summary alone; optional there (older captures), well-formed when present.
-  const businessPerformanceMatches = type === "overview" ? proof?.businessPerformance === undefined || businessPerformanceEvidenceSchema.safeParse(proof.businessPerformance).success : proof?.businessPerformance === undefined;
+  // Business performance values belong to the Business performance summary captures alone (the Executive Summary, and
+  // weekly-v2's Previous Week overview); optional there (older captures), well-formed when present.
+  const businessPerformanceMatches = isBusinessPerformanceType(type) ? proof?.businessPerformance === undefined || businessPerformanceEvidenceSchema.safeParse(proof.businessPerformance).success : proof?.businessPerformance === undefined;
   return Boolean(proof && listingMatches && deliverabilityEvidenceMatches && subscriberGrowthEvidenceMatches && businessPerformanceMatches && proof.captureSpecVersion === REPORT_CAPTURE_SPEC_VERSION && proof.sectionKey === spec.key && proof.sourceIdentity === spec.sourceIdentity && proof.sourceFamily === spec.sourceFamily && proof.semanticCard === spec.semanticCard && proof.semanticTab === spec.semanticTab && proof.datePolicy === spec.datePolicy);
 }
 
@@ -216,6 +251,8 @@ export const reportSectionKeySchema = z.enum([
   "campaign_performance", "flow_performance", "signup_form", "welcome_flow",
   "customer_split", "deliverability", "campaign_metrics", "flow_metrics", "list_growth",
   "analysis", "next_month_plan", "email_subscriber_growth",
+  // Weekly-v2 only.
+  "previous_period_overview", "next_week_plan",
 ]);
 export type ReportSectionKey = z.infer<typeof reportSectionKeySchema>;
 
@@ -547,6 +584,7 @@ export const screenshotSectionMapping: Readonly<Record<ScreenshotType, ReportSec
   flow_metrics: "flow_metrics",
   list_growth: "list_growth",
   email_subscriber_growth: "email_subscriber_growth",
+  previous_period_overview: "previous_period_overview",
 };
 
 /**
@@ -558,6 +596,66 @@ export function automaticCaptureTypesForSections(sections: SectionConfiguration)
     && (!spec.reportOptIn || (sections[screenshotSectionMapping[spec.screenshotType]] !== undefined && sections[screenshotSectionMapping[spec.screenshotType]] !== "disabled")))
     .map((spec) => spec.screenshotType);
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Weekly report format. Weekly reports have their own capture contract and template; nothing here applies to monthly.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** Weekly reports generated before weekly-v2 (ten captures, landscape monthly-style pages). Retired for new reports. */
+export const LEGACY_WEEKLY_TEMPLATE_VERSION = "tention-weekly-v1" as const;
+/** The current weekly format: Weekly Summary, Overview (previous + current week), Top Campaigns, Top Flows, Next week's Plan. */
+export const WEEKLY_TEMPLATE_VERSION = "tention-weekly-v2" as const;
+export type WeeklyTemplateVersion = typeof LEGACY_WEEKLY_TEMPLATE_VERSION | typeof WEEKLY_TEMPLATE_VERSION;
+/** The weekly-v2 required evidence, in capture order. Monthly's ten-section contract is not involved. */
+export const WEEKLY_CAPTURE_TYPES = ["overview", "previous_period_overview", "top_campaigns", "top_flows"] as const satisfies readonly ScreenshotType[];
+/** Section configuration stored on every weekly-v2 report. Next week's Plan is optional and never blocks generation. */
+export const WEEKLY_SECTION_CONFIGURATION: Readonly<SectionConfiguration> = {
+  executive_summary: "required", previous_period_overview: "required", top_campaigns: "required", top_flows: "required", next_week_plan: "optional",
+};
+export const WEEKLY_NEXT_WEEK_PLAN_MAX_LENGTH = 5_000;
+/**
+ * Structured weekly content stored on a weekly report (never inside the renderer): its template version, plus the
+ * account manager's optional Next week's Plan. Absent on monthly reports and on weekly reports created before weekly-v2.
+ */
+export const weeklyContentSchema = z.object({
+  templateVersion: z.literal(WEEKLY_TEMPLATE_VERSION),
+  nextWeekPlan: z.string().trim().min(1).max(WEEKLY_NEXT_WEEK_PLAN_MAX_LENGTH).nullable(),
+}).strict();
+export type WeeklyContent = z.infer<typeof weeklyContentSchema>;
+
+/**
+ * The weekly template a weekly report renders with. A report that records one uses it. A report without one was created
+ * before weekly-v2: if it is generated, its stored weekly-v1 PDF stays its record (read-only history); otherwise it has
+ * no artifact yet and is generated with the current weekly format.
+ */
+export function weeklyTemplateVersionOf(report: { weeklyContent?: WeeklyContent | null | undefined; status: ReportStatus }): WeeklyTemplateVersion {
+  return report.weeklyContent?.templateVersion ?? (report.status === "generated" ? LEGACY_WEEKLY_TEMPLATE_VERSION : WEEKLY_TEMPLATE_VERSION);
+}
+/** True for a weekly report whose canonical record is a retired weekly-v1 PDF (kept unchanged, never re-rendered). */
+export function isLegacyWeeklyReport(report: { reportType?: ReportType | null | undefined; weeklyContent?: WeeklyContent | null | undefined; status: ReportStatus }): boolean {
+  return reportTypeOf(report) === "weekly" && weeklyTemplateVersionOf(report) === LEGACY_WEEKLY_TEMPLATE_VERSION;
+}
+/**
+ * The automatic captures a report needs. Monthly: exactly `automaticCaptureTypesForSections` (unchanged). Weekly-v2: the
+ * weekly contract. A legacy weekly-v1 report keeps the contract it was generated with.
+ */
+export function reportCaptureTypes(report: { reportType?: ReportType | null | undefined; weeklyContent?: WeeklyContent | null | undefined; status: ReportStatus; sections: SectionConfiguration }): ScreenshotType[] {
+  if (reportTypeOf(report) !== "weekly" || isLegacyWeeklyReport(report)) return automaticCaptureTypesForSections(report.sections);
+  return [...WEEKLY_CAPTURE_TYPES];
+}
+
+/**
+ * The sections an automatic capture run may work on, per report — the one contract shared by the extension's automatic
+ * runner and the API's run diagnostics / evidence routes, so the two can never drift apart. Monthly (and historical
+ * weekly-v1): the ten Monthly automatic sections, exactly as before. Weekly-v2: its four captures, in capture order.
+ * `previous_period_overview` is a weekly-only section; a Monthly run never accepts it.
+ */
+export const MONTHLY_AUTOMATIC_RUN_SECTIONS = ["overview", "top_campaigns", "top_flows", "month_comparison", "campaign_performance", "campaign_metrics", "flow_performance", "flow_metrics", "deliverability", "email_subscriber_growth"] as const satisfies readonly ScreenshotType[];
+export function automaticRunSectionsFor(report: Parameters<typeof reportCaptureTypes>[0]): readonly ScreenshotType[] {
+  return reportTypeOf(report) === "weekly" && !isLegacyWeeklyReport(report) ? WEEKLY_CAPTURE_TYPES : MONTHLY_AUTOMATIC_RUN_SECTIONS;
+}
+/** Every section any report type's automatic run supports (a cheap first check before the report is loaded). */
+export const ALL_AUTOMATIC_RUN_SECTIONS: readonly ScreenshotType[] = [...new Set<ScreenshotType>([...MONTHLY_AUTOMATIC_RUN_SECTIONS, ...WEEKLY_CAPTURE_TYPES])];
 
 export const screenshotRecordSchema = z.object({
   id: z.string().min(1),
@@ -625,6 +723,8 @@ export const reportDraftSchema = z.object({
   period: reportPeriodSchema,
   status: reportStatusSchema,
   sections: sectionConfigurationSchema,
+  /** Weekly-v2 reports only (see weeklyContentSchema). Absent everywhere else, so monthly reports serialize as before. */
+  weeklyContent: weeklyContentSchema.optional(),
   screenshots: z.array(screenshotRecordSchema),
   validation: reportValidationStateSchema,
   version: z.number().int().positive(),
@@ -871,4 +971,106 @@ export function reportCover(report: Pick<ReportDraft, "client" | "reportMonth" |
     : new Intl.DateTimeFormat("en-US", { month: "long", year: "numeric", timeZone: "UTC" }).format(new Date(Date.UTC(report.reportMonth.year, report.reportMonth.month - 1, 1)));
   const metrics = Object.fromEntries(COVER_METRICS.map(({ key, label }) => [key, { ...verified.values[key], label, formatted: formatCoverMoney(verified.values[key].amount, currency) }])) as VerifiedCover["metrics"];
   return { ok: true, cover: { currency, reportMonthLabel: monthLabel, metrics, totalAttributedRevenue: verified.totalAttributedRevenue, smsAttributedRevenue: verified.smsAttributedRevenue, period: exact, capturedAt: shot.capturedAt, screenshotId: shot.id, sha256: shot.sha256 } };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Weekly Summary (weekly-v2): the report's own verified Business performance summary values plus Klaviyo's printed
+// campaign/flow shares, cross-checked against the verified dollar values. Never OCR, never compact text.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** A percentage exactly as displayed ("43.78%"), kept as an exact decimal string with integer hundredths for checks. */
+export interface ParsedPercent { raw: string; /** "43.78" */ value: string; /** 4378 (hundredths of a percent) */ hundredths: number }
+export interface WeeklySummary {
+  brandName: string; periodStart: string; periodEnd: string; currency: string;
+  totalRevenue: ParsedMoney & { formatted: string };
+  /** Klaviyo total attributed revenue: Email + SMS (+ any other channel Klaviyo attributes). */
+  totalAttributedRevenue: ParsedMoney & { formatted: string };
+  /** The Email channel only. */
+  emailAttributedRevenue: ParsedMoney & { formatted: string };
+  campaignRevenuePercentage: ParsedPercent & { formatted: string };
+  flowRevenuePercentage: ParsedPercent & { formatted: string };
+  screenshotId: string;
+}
+export type WeeklySummaryIssueCode = CoverIssueCode | "WEEKLY_SUMMARY_SHARE_MISSING" | "WEEKLY_SUMMARY_SHARE_MALFORMED" | "WEEKLY_SUMMARY_SHARE_INCONSISTENT";
+export interface WeeklySummaryIssue { code: WeeklySummaryIssueCode; metric: string | null; message: string }
+export type WeeklySummaryResult = { ok: true; summary: WeeklySummary } | { ok: false; issues: WeeklySummaryIssue[] };
+export const WEEKLY_SUMMARY_LABELS = {
+  brandName: "Brand", totalRevenue: "Total Revenue", totalAttributedRevenue: "Total Attributed Revenue", emailAttributedRevenue: "Email Attributed Revenue",
+  campaignRevenuePercentage: "Total Revenue from Campaigns (%)", flowRevenuePercentage: "Total Revenue from Flows (%)",
+} as const;
+/**
+ * Displayed share vs. the share calculated from the verified values may differ by rounding only: Klaviyo rounds the
+ * share it prints to hundredths of a percent, and each money value is itself rounded to the minor unit.
+ */
+const SHARE_TOLERANCE_HUNDREDTHS = 1;
+
+/** "43.78%" → exact hundredths; anything else (compact, missing %, more than two decimals) is refused. */
+export function parseDisplayedPercent(raw: string): ParsedPercent | null {
+  const match = raw.replace(/\u00a0/g, " ").trim().match(/^(\d{1,3})(?:\.(\d{1,2}))?\s?%$/);
+  if (!match) return null;
+  const hundredths = Number(match[1]) * 100 + Number((match[2] ?? "").padEnd(2, "0"));
+  if (hundredths > 10_000) return null;
+  return { raw, value: `${Number(match[1])}.${(match[2] ?? "").padEnd(2, "0")}`, hundredths };
+}
+/** Share of `part` in `whole`, in hundredths of a percent, rounded half up; integer arithmetic on minor units. */
+export function shareHundredths(partMinor: number, wholeMinor: number): number | null {
+  if (wholeMinor <= 0 || partMinor < 0) return null;
+  return Math.floor((partMinor * 20_000 + wholeMinor) / (2 * wholeMinor));
+}
+
+/**
+ * The Weekly Summary for a weekly report: the cover verification (this report's own accepted, period-verified Executive
+ * Summary capture, same client and exact week, in the report currency) plus Total Attributed Revenue and Klaviyo's
+ * printed campaign/flow shares. Each printed share must agree with campaigns ÷ (campaigns + flows) of the verified
+ * values, and the two shares must add up to 100%; otherwise the summary is not verified and generation is blocked.
+ */
+export function weeklySummary(report: Pick<ReportDraft, "client" | "reportMonth" | "period" | "screenshots"> & Partial<Pick<ReportDraft, "reportType">>): WeeklySummaryResult {
+  const cover = reportCover(report);
+  if (!cover.ok) return cover;
+  const shot = report.screenshots.find(({ id }) => id === cover.cover.screenshotId)!;
+  const checked = checkWeeklyShares(shot.sourceProof?.businessPerformance, cover.cover.currency);
+  if (!checked.ok) return checked;
+  const currency = cover.cover.currency;
+  const money = (value: ParsedMoney) => ({ ...value, formatted: formatCoverMoney(value.amount, currency) });
+  const percent = (value: ParsedPercent) => ({ ...value, formatted: `${value.value}%` });
+  return { ok: true, summary: {
+    brandName: report.client.name, periodStart: report.period.startDate, periodEnd: report.period.endDate, currency,
+    totalRevenue: money(cover.cover.metrics.totalRevenue), totalAttributedRevenue: money(checked.totalAttributedRevenue), emailAttributedRevenue: money(cover.cover.metrics.emailAttributedRevenue),
+    campaignRevenuePercentage: percent(checked.campaignShare), flowRevenuePercentage: percent(checked.flowShare), screenshotId: cover.cover.screenshotId,
+  } };
+}
+
+/**
+ * The weekly-only checks on one Business performance summary readout: the cover values verify, Total attributed revenue
+ * is present, and Klaviyo's printed campaign/flow shares agree with campaigns ÷ (campaigns + flows) and add up to 100%.
+ * Shared by the backend summary and the extension's capture-time check, so both apply the same rule.
+ */
+export function checkWeeklyShares(evidence: BusinessPerformanceEvidence | null | undefined, currency: string | null): { ok: true; totalAttributedRevenue: ParsedMoney; campaignShare: ParsedPercent; flowShare: ParsedPercent } | { ok: false; issues: WeeklySummaryIssue[] } {
+  const verified = verifyBusinessPerformance(evidence, currency);
+  if (!verified.ok) return verified;
+  const issues: WeeklySummaryIssue[] = [];
+  const total = verified.totalAttributedRevenue;
+  if (!total) issues.push({ code: "COVER_METRIC_MISSING", metric: WEEKLY_SUMMARY_LABELS.totalAttributedRevenue, message: "Total attributed revenue was not read from the Business performance summary." });
+  const share = (raw: string | null | undefined, label: string) => {
+    if (!raw) { issues.push({ code: "WEEKLY_SUMMARY_SHARE_MISSING", metric: label, message: `${label} was not read from the Business performance summary.` }); return null; }
+    const parsed = parseDisplayedPercent(raw);
+    if (!parsed) issues.push({ code: "WEEKLY_SUMMARY_SHARE_MALFORMED", metric: label, message: `${label}: "${raw}" is not an exact percentage.` });
+    return parsed;
+  };
+  const campaignShare = share(evidence?.campaignRevenueShare, WEEKLY_SUMMARY_LABELS.campaignRevenuePercentage);
+  const flowShare = share(evidence?.flowRevenueShare, WEEKLY_SUMMARY_LABELS.flowRevenuePercentage);
+  const campaign = verified.values.campaignRevenue; const flow = verified.values.flowRevenue;
+  if (campaignShare && flowShare) {
+    const whole = campaign.minor + flow.minor;
+    const expectedCampaign = shareHundredths(campaign.minor, whole); const expectedFlow = shareHundredths(flow.minor, whole);
+    if (expectedCampaign === null || expectedFlow === null) {
+      issues.push({ code: "WEEKLY_SUMMARY_SHARE_INCONSISTENT", metric: null, message: "Campaign and flow revenue are zero, so their shares cannot be verified." });
+    } else {
+      if (Math.abs(expectedCampaign - campaignShare.hundredths) > SHARE_TOLERANCE_HUNDREDTHS) issues.push({ code: "WEEKLY_SUMMARY_SHARE_INCONSISTENT", metric: WEEKLY_SUMMARY_LABELS.campaignRevenuePercentage, message: `Klaviyo shows ${campaignShare.raw}, but Campaigns ${campaign.raw} ÷ (${campaign.raw} + ${flow.raw}) is ${(expectedCampaign / 100).toFixed(2)}%.` });
+      if (Math.abs(expectedFlow - flowShare.hundredths) > SHARE_TOLERANCE_HUNDREDTHS) issues.push({ code: "WEEKLY_SUMMARY_SHARE_INCONSISTENT", metric: WEEKLY_SUMMARY_LABELS.flowRevenuePercentage, message: `Klaviyo shows ${flowShare.raw}, but Flows ${flow.raw} ÷ (${campaign.raw} + ${flow.raw}) is ${(expectedFlow / 100).toFixed(2)}%.` });
+      if (Math.abs(campaignShare.hundredths + flowShare.hundredths - 10_000) > SHARE_TOLERANCE_HUNDREDTHS) issues.push({ code: "WEEKLY_SUMMARY_SHARE_INCONSISTENT", metric: null, message: `Campaign ${campaignShare.raw} + Flow ${flowShare.raw} does not add up to 100%.` });
+    }
+  }
+  if (issues.length || !total || !campaignShare || !flowShare) return { ok: false, issues };
+  return { ok: true, totalAttributedRevenue: total, campaignShare, flowShare };
 }

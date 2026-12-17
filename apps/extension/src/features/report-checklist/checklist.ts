@@ -1,5 +1,5 @@
 import {
-  matchesReportCaptureSpec, REPORT_CAPTURE_SPEC_V1, reportSectionKeySchema, screenshotSectionMapping,
+  isLegacyWeeklyReport, matchesReportCaptureSpec, REPORT_CAPTURE_SPEC_V1, reportCaptureTypes, reportSectionKeySchema, screenshotSectionMapping,
   type ReportDraft, type ReportSectionKey, type ScreenshotType, type SectionRequirement,
 } from "@tention/report-schema";
 
@@ -17,15 +17,25 @@ const baseLabels: Record<ReportSectionKey, string> = {
   flow_performance: "Flow Performance", signup_form: "Signup Form Performance", welcome_flow: "Welcome Flow Performance",
   customer_split: "Customer Split", deliverability: "Deliverability Score", campaign_metrics: "Campaign Metrics",
   flow_metrics: "Flow Metrics", list_growth: "Historical List Growth", analysis: "Analysis", next_month_plan: "Next Month Plan",
-  email_subscriber_growth: "Subscriber Growth",
+  email_subscriber_growth: "Subscriber Growth", previous_period_overview: "Overview - Previous Week", next_week_plan: "Next week's Plan",
 };
 /** Weekly wording for the same sections: the comparison is with the previous seven days, not the previous month. */
-const weeklyLabels: Partial<Record<ReportSectionKey, string>> = { month_comparison: "Previous Week Comparison", top_campaigns: "Top Campaigns", top_flows: "Top Flows" };
+const weeklyLabels: Partial<Record<ReportSectionKey, string>> = { executive_summary: "Overview - Current Week", month_comparison: "Previous Week Comparison", top_campaigns: "Top Campaigns", top_flows: "Top Flows" };
 const screenshotBySection = Object.fromEntries(
   Object.entries(screenshotSectionMapping).map(([type, section]) => [section, type]),
 ) as Partial<Record<ReportSectionKey, ScreenshotType>>;
 
 export function buildReportChecklist(report: ReportDraft): ChecklistItem[] {
+  // Weekly-v2: exactly the weekly capture contract, in capture order (the plan is edited separately, never a capture).
+  if (report.reportType === "weekly" && !isLegacyWeeklyReport(report)) {
+    const labels = { ...baseLabels, ...weeklyLabels };
+    return reportCaptureTypes(report).map((screenshotType) => {
+      const section = screenshotSectionMapping[screenshotType];
+      const screenshot = report.screenshots.find(({ type }) => type === screenshotType);
+      const state = !screenshot ? "missing" : !matchesReportCaptureSpec(screenshotType, screenshot.sourceProof) ? "stale" : screenshot.approved ? "approved" : "unapproved";
+      return { section, label: labels[section], requirement: "required", screenshotType, state };
+    });
+  }
   return reportSectionKeySchema.options
     .filter((section) => section !== "list_growth" && report.sections[section] !== undefined)
     .map((section) => {

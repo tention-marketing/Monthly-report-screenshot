@@ -26,7 +26,7 @@ const reportSectionByCaptureSection: Readonly<Record<ReportCaptureSectionKey, st
   executive_summary: "executive_summary", month_comparison: "month_comparison", top_campaigns: "top_campaigns", top_flows: "top_flows",
   campaign_performance: "campaign_performance", campaign_metrics: "campaign_metrics", flow_performance: "flow_performance", flow_metrics: "flow_metrics",
   signup_form_performance: "signup_form", welcome_flow_performance: "welcome_flow", customer_split: "customer_split", deliverability: "deliverability", list_growth: "list_growth",
-  email_subscriber_growth: "email_subscriber_growth",
+  email_subscriber_growth: "email_subscriber_growth", previous_period_overview: "previous_period_overview",
 };
 const targetRequirements: Partial<Record<ReportCaptureSectionKey, readonly string[]>> = {
   signup_form_performance: ["signupForms"],

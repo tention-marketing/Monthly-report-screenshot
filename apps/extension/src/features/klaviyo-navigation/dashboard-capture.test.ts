@@ -824,6 +824,21 @@ describe("Business performance summary values for the report cover", () => {
       businessPerformanceReadout: { totalAttributedRevenue: { labels: expect.arrayContaining(["Attributed revenue (20.83% of total)"]), values: ["$173,849.26"] }, flowRevenue: { labels: ["Flows"], values: ["$117,321.75"] } } });
   });
 
+  it("reads Klaviyo's printed Campaigns / Flows share beside each row, never the vs-previous-period deltas", async () => {
+    liveSummary("Sep 1, 2026 - Sep 30, 2026");
+    const outcome = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, sep);
+    expect(outcome).toMatchObject({ ok: true, businessPerformance: { campaignRevenueShare: "32.52%", flowRevenueShare: "67.48%" } });
+  });
+
+  it("a missing or ambiguous share is null and never fails the card (monthly does not use it)", async () => {
+    liveSummary("Sep 1, 2026 - Sep 30, 2026");
+    const shares = Array.from(document.querySelectorAll("#summary-card p")).filter((node) => /^\d+\.\d+%$/.test(node.textContent ?? ""));
+    shares.find((node) => node.textContent === "32.52%")!.remove();
+    shares.find((node) => node.textContent === "67.48%")!.insertAdjacentHTML("afterend", "<p>12.00%</p>");
+    const outcome = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, sep);
+    expect(outcome).toMatchObject({ ok: true, businessPerformanceIssues: [], businessPerformance: { campaignRevenue: "$56,527.51", campaignRevenueShare: null, flowRevenueShare: null } });
+  });
+
   it("names the missing metric instead of inventing a value", async () => {
     liveSummary("Sep 1, 2026 - Sep 30, 2026", { flows: null });
     const outcome = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, sep);

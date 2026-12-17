@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { createScreenshotSourceProof, type ReportDraft, type ScreenshotRecord } from "@tention/report-schema";
 import {
   createReportDraft, createWeeklyReportDraft, InMemoryReportDraftRepository, reportIdentityKey, ReportDomainError,
-  upsertScreenshotMetadata, upsertScreenshotMetadataBatch, validateReportDraft,
+  upsertScreenshotMetadata, upsertScreenshotMetadataBatch, validateReportDraft, setWeeklyNextWeekPlan, withCurrentWeeklyTemplate,
 } from "./index.js";
 
 const now = new Date("2026-12-14T15:00:00Z");
@@ -27,7 +27,9 @@ describe("weekly report drafts", () => {
     expect(report.reportType).toBe("weekly");
     expect(report.period).toEqual({ startDate: "2026-12-07", endDate: "2026-12-13", previousStartDate: "2026-11-30", previousEndDate: "2026-12-06" });
     expect(report.reportMonth).toEqual({ year: 2026, month: 12 });
-    expect(report.validation.errors).toEqual([expect.objectContaining({ code: "REQUIRED_SCREENSHOT_MISSING" })]);
+    // Weekly-v2 contract: exactly the four weekly captures, never Monthly's sections.
+    expect(report.validation.errors.map(({ code, screenshotType }) => `${code}:${screenshotType}`).sort()).toEqual(["overview", "previous_period_overview", "top_campaigns", "top_flows"].map((type) => `REQUIRED_SCREENSHOT_MISSING:${type}`));
+    expect(report.weeklyContent).toEqual({ templateVersion: "tention-weekly-v2", nextWeekPlan: null });
   });
 
   it.each([["Tuesday", "2026-12-08", "2026-12-14"], ["Sunday", "2026-11-29", "2026-12-05"]])("accepts a %s start", (_day, start, end) => {
@@ -61,7 +63,8 @@ describe("weekly report drafts", () => {
   it("accepts a capture made for this exact week", () => {
     const report = week();
     const updated = upsertScreenshotMetadata(report, overviewFor(report), "overview", { now });
-    expect(updated.validation.errors).toEqual([]);
+    expect(updated.validation.errors.filter(({ code }) => code !== "REQUIRED_SCREENSHOT_MISSING")).toEqual([]);
+    expect(updated.validation.errors.map(({ screenshotType }) => screenshotType)).not.toContain("overview");
   });
 
   it("refuses a capture made for another week in the same month, or without its week", () => {
@@ -120,7 +123,7 @@ describe("weekly drafts from a Week Ending", () => {
   it("derives Dec 7–13 (and Nov 30–Dec 6) from Week Ending Dec 13", () => {
     const report = createWeeklyReportDraft({ client: ny, periodEnd: "2026-12-13", sections: {} }, { now: new Date("2026-12-14T15:00:00Z") });
     expect(report.period).toEqual({ startDate: "2026-12-07", endDate: "2026-12-13", previousStartDate: "2026-11-30", previousEndDate: "2026-12-06" });
-    expect(report.validation.errors).toEqual([]);
+    expect(report.validation.errors.filter(({ code }) => code !== "REQUIRED_SCREENSHOT_MISSING")).toEqual([]);
   });
   it.each([
     ["the client's in-progress day", "2026-12-14", "2026-12-14T15:00:00Z"],
@@ -134,5 +137,30 @@ describe("weekly drafts from a Week Ending", () => {
     expect(() => createWeeklyReportDraft({ client: ny, periodStart: "2026-12-06", periodEnd: "2026-12-13", sections: {} }, { now })).toThrow(expect.objectContaining({ code: "INVALID_WEEKLY_PERIOD" }));
     expect(() => createWeeklyReportDraft({ client: ny, periodEnd: "2026-02-30", sections: {} }, { now })).toThrow(expect.objectContaining({ code: "INVALID_WEEKLY_PERIOD" }));
     expect(() => createWeeklyReportDraft({ client: ny, sections: {} }, { now })).toThrow(expect.objectContaining({ code: "INVALID_WEEKLY_PERIOD" }));
+  });
+});
+
+describe("weekly-v2 contract, plan and cross-client/period safety", () => {
+  it("rejects a capture from another client or another week", () => {
+    const report = week();
+    expect(() => upsertScreenshotMetadata(report, overviewFor(report, { clientId: "club-furniture-outlet" }), "overview", { now })).toThrow(/another client/);
+    // A stored record from another client (e.g. copied data) still fails validation.
+    expect(validateReportDraft({ ...report, screenshots: [overviewFor(report, { clientId: "club-furniture-outlet" })] }, { now }).errors.map(({ code }) => code)).toContain("SCREENSHOT_CLIENT_MISMATCH");
+    expect(() => upsertScreenshotMetadata(report, overviewFor(report, { reportPeriod: { startDate: "2026-11-30", endDate: "2026-12-06" } }), "overview", { now })).toThrow(ReportDomainError);
+  });
+  it("sets, trims and clears the optional Next week's Plan; refuses monthly and generated reports", () => {
+    const report = week();
+    const planned = setWeeklyNextWeekPlan(report, "  Send the gift guide  ", { now });
+    expect(planned.weeklyContent?.nextWeekPlan).toBe("Send the gift guide");
+    expect(planned.version).toBe(report.version + 1);
+    expect(setWeeklyNextWeekPlan(planned, "", { now }).weeklyContent?.nextWeekPlan).toBeNull();
+    expect(() => setWeeklyNextWeekPlan({ ...report, status: "generated" }, "x", { now })).toThrow(/before the weekly report is generated/);
+    const monthly = createReportDraft({ client, reportMonth: { year: 2026, month: 11 }, sections: {} }, { now });
+    expect(() => setWeeklyNextWeekPlan(monthly, "x", { now })).toThrow(/weekly reports only/);
+  });
+  it("a weekly report without stored weekly content is weekly-v1 history only when generated", () => {
+    const { weeklyContent: _none, ...legacy } = week();
+    expect(withCurrentWeeklyTemplate(legacy as ReportDraft).weeklyContent?.templateVersion).toBe("tention-weekly-v2");
+    expect(withCurrentWeeklyTemplate({ ...legacy, status: "generated" } as ReportDraft).weeklyContent).toBeUndefined();
   });
 });

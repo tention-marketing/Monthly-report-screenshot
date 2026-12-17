@@ -5,7 +5,7 @@ export * from "./client-report-targets.js";
 export * from "./client-id.js";
 export * from "./client-deletion.js";
 import {
-  isAcceptedCapture, isValidIanaTimeZone, reportTypeOf, matchesReportCaptureSpec, REPORT_CAPTURE_SPEC_V1, reportCaptureSpecByScreenshotType, TOP_CAMPAIGNS_LIMIT, reportSectionKeySchema, screenshotSectionMapping,
+  isAcceptedCapture, isValidIanaTimeZone, reportTypeOf, matchesReportCaptureSpec, isLegacyWeeklyReport, reportCaptureTypes, WEEKLY_SECTION_CONFIGURATION, WEEKLY_TEMPLATE_VERSION, weeklyContentSchema, REPORT_CAPTURE_SPEC_V1, reportCaptureSpecByScreenshotType, TOP_CAMPAIGNS_LIMIT, reportSectionKeySchema, screenshotSectionMapping,
   type ClientSummary, type ReportDraft, type ReportMonth, type ReportSectionKey,
   type ReportStatus, type ReportValidationIssue, type ReportValidationState,
   reportDraftSchema, reportLifecycleEventSchema, type ReportLifecycleEvent,
@@ -20,7 +20,7 @@ export type ValidationIssueCode =
   | "DUPLICATE_SCREENSHOT_TYPE" | "DUPLICATE_SCREENSHOT_SOURCE" | "SCREENSHOT_SOURCE_PROOF_MISSING" | "SCREENSHOT_SOURCE_IDENTITY_MISMATCH" | "SCREENSHOT_SOURCE_URL_MISMATCH" | "SCREENSHOT_SOURCE_PERIOD_MISMATCH" | "DISABLED_SECTION_SCREENSHOT_PRESENT"
   | "UNKNOWN_SECTION_CONFIGURATION"
   // Weekly reports only.
-  | "REPORT_PERIOD_INCOMPLETE" | "INVALID_WEEKLY_PERIOD" | "SCREENSHOT_PERIOD_MISMATCH";
+  | "REPORT_PERIOD_INCOMPLETE" | "INVALID_WEEKLY_PERIOD" | "SCREENSHOT_PERIOD_MISMATCH" | "WEEKLY_CONTENT_INVALID";
 
 export type ReportEvent =
   | "START_DATA_FETCH" | "DATA_FETCH_SUCCEEDED" | "DATA_FETCH_FAILED"
@@ -53,7 +53,8 @@ export interface CreateWeeklyReportDraftInput {
   periodEnd?: string | null;
   /** Optional; when given with periodEnd it must equal end−6 (a week is never stretched or shrunk). */
   periodStart?: string | null;
-  sections: SectionConfiguration;
+  /** Ignored: a weekly report always uses the weekly-v2 contract (WEEKLY_SECTION_CONFIGURATION). Kept for API compatibility. */
+  sections?: SectionConfiguration;
 }
 
 /**
@@ -74,7 +75,9 @@ export function createWeeklyReportDraft(input: CreateWeeklyReportDraftInput, con
     reportMonth: weeklyBucketMonth(resolved.period.startDate),
     period: resolved.period,
     status: "draft",
-    sections: { ...input.sections },
+    // Weekly reports have their own contract; Monthly's ten sections never apply to them.
+    sections: { ...WEEKLY_SECTION_CONFIGURATION },
+    weeklyContent: { templateVersion: WEEKLY_TEMPLATE_VERSION, nextWeekPlan: null },
     screenshots: [],
     validation: { status: "pending", errors: [], warnings: [] },
     version: 1,
@@ -126,6 +129,32 @@ export function enableEmailSubscriberGrowth(draft: ReportDraft, context: DomainC
   if (draft.sections.email_subscriber_growth === "required") return draft;
   const next = { ...draft, sections: { ...draft.sections, email_subscriber_growth: "required" as const }, version: draft.version + 1, updatedAt: validInstant(context.now).toISOString() };
   return { ...next, validation: validateReportDraft(next, context) };
+}
+
+/**
+ * Sets (or clears, with null/blank) a weekly-v2 report's optional Next week's Plan. Account-manager text is stored as
+ * entered (trimmed), never rewritten. Only the plan, version, updatedAt and recomputed validation change. A report that
+ * is generating or generated, a monthly report, and a retired weekly-v1 report cannot be edited this way.
+ */
+export function setWeeklyNextWeekPlan(draft: ReportDraft, plan: string | null, context: DomainContext): ReportDraft {
+  if (reportTypeOf(draft) !== "weekly") throw new ReportDomainError("WEEKLY_CONTENT_INVALID", "Next week's Plan belongs to weekly reports only.");
+  if (isLegacyWeeklyReport(draft)) throw new ReportDomainError("WEEKLY_CONTENT_INVALID", "This weekly report was generated with the retired weekly format; its stored PDF is kept unchanged.");
+  if (draft.status === "generating" || draft.status === "generated") throw new ReportDomainError("WEEKLY_CONTENT_INVALID", "Next week's Plan can be edited only before the weekly report is generated.");
+  const parsed = weeklyContentSchema.safeParse({ templateVersion: WEEKLY_TEMPLATE_VERSION, nextWeekPlan: plan?.trim() ? plan.trim() : null });
+  if (!parsed.success) throw new ReportDomainError("WEEKLY_CONTENT_INVALID", "Next week's Plan is too long.");
+  if (draft.weeklyContent && draft.weeklyContent.nextWeekPlan === parsed.data.nextWeekPlan) return draft;
+  const next = { ...draft, weeklyContent: parsed.data, version: draft.version + 1, updatedAt: validInstant(context.now).toISOString() };
+  return { ...next, validation: validateReportDraft(next, context) };
+}
+
+/**
+ * A weekly report created before weekly-v2 that has no artifact yet records the current weekly template the first time
+ * it is generated, so its artifact is always found under the template it was rendered with. Everything else is returned
+ * unchanged (monthly reports never gain weekly content).
+ */
+export function withCurrentWeeklyTemplate(draft: ReportDraft): ReportDraft {
+  if (reportTypeOf(draft) !== "weekly" || draft.weeklyContent || isLegacyWeeklyReport(draft)) return draft;
+  return { ...draft, weeklyContent: { templateVersion: WEEKLY_TEMPLATE_VERSION, nextWeekPlan: null } };
 }
 
 /**
@@ -229,6 +258,8 @@ export function validateReportDraft(draft: ReportDraft, context: DomainContext):
 }
 
 function isCurrentRequiredCapture(section: ReportSectionKey, draft: ReportDraft): boolean {
+  // Weekly-v2: exactly the weekly capture contract, whatever sections an older weekly report stored.
+  if (reportTypeOf(draft) === "weekly" && !isLegacyWeeklyReport(draft)) return reportCaptureTypes(draft).some((type) => screenshotSectionMapping[type] === section);
   const spec = REPORT_CAPTURE_SPEC_V1.find((candidate) => candidate.key === section);
   return draft.sections[section] !== undefined && (spec?.automationStatus === "auto" || draft.sections[section] === "required");
 }
@@ -278,6 +309,7 @@ function isCampaignsListUrl(sourceUrl: string): boolean {
 function expectedPeriod(spec: ReportCaptureSpec, draft: ReportDraft): CapturePeriodProof | null {
   if (spec.datePolicy === "EXACT_MONTH") return { startDate: draft.period.startDate, endDate: draft.period.endDate };
   if (spec.datePolicy === "PREVIOUS_MONTH_COMPARISON") return { startDate: draft.period.startDate, endDate: draft.period.endDate, comparisonStartDate: draft.period.previousStartDate, comparisonEndDate: draft.period.previousEndDate };
+  if (spec.datePolicy === "PREVIOUS_PERIOD") return { startDate: draft.period.previousStartDate, endDate: draft.period.previousEndDate };
   return null;
 }
 function captureTitle(key: string): string { return key.split("_").map((value) => value[0]!.toUpperCase() + value.slice(1)).join(" "); }
@@ -354,7 +386,8 @@ export function upsertScreenshotMetadataBatch(
 
 /** A replacement invalidates a completed capture review only for a required screenshot. */
 export function replacementInvalidatesCaptureReview(draft: ReportDraft, routeType: ScreenshotType): boolean {
-  return (draft.status === "ready_for_review" || draft.status === "generated" || draft.status === "auto_validated") && draft.sections[screenshotSectionMapping[routeType]] === "required";
+  const required = reportTypeOf(draft) === "weekly" && !isLegacyWeeklyReport(draft) ? reportCaptureTypes(draft).includes(routeType) : draft.sections[screenshotSectionMapping[routeType]] === "required";
+  return (draft.status === "ready_for_review" || draft.status === "generated" || draft.status === "auto_validated") && required;
 }
 
 export function replaceScreenshotAndInvalidateCaptureReview(

@@ -22,6 +22,8 @@ export async function importCompletedAutomaticCaptureRun(options: { repository: 
   const directory = join(options.repositoryRoot, "output/extension-automatic-acceptance", options.runId);
   const file = join(directory, "results.json");
   const run = JSON.parse(await readFile(file, "utf8")) as Record<string, any>;
+  // Whole-run import is the Monthly calendar-month path. Weekly reports save each section on the report as it passes.
+  if (typeof run.reportId === "string" && (await options.repository.getById(run.reportId))?.reportType === "weekly") throw new ReportDomainError("REPORT_VALIDATION_FAILED", "Weekly reports save each automatic capture on the report as it passes; whole-run import is monthly-only.");
   const reportMonth = run.reportMonth;
   if (!Number.isInteger(reportMonth?.year) || !Number.isInteger(reportMonth?.month) || reportMonth.month < 1 || reportMonth.month > 12) {
     throw new ReportDomainError("REPORT_VALIDATION_FAILED", "Automatic capture run does not identify a valid report month.");

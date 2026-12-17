@@ -1,17 +1,13 @@
-import type { ReportDraft } from "@tention/report-schema";
+import { automaticRunSectionsFor, type ReportDraft } from "@tention/report-schema";
 import { buildReportChecklist, type ChecklistItem } from "../report-checklist/checklist.js";
 
 /** Capture Klaviyo Home evidence first (Executive Summary, Top 5 Flows), then reuse that toolbar-authorized tab for Business Review. */
 const runnerSectionOrder = [
-  "executive_summary", "top_flows", "top_campaigns", "month_comparison",
+  "executive_summary", "previous_period_overview", "top_flows", "top_campaigns", "month_comparison",
   "campaign_performance", "campaign_metrics", "flow_performance", "flow_metrics", "deliverability",
   "email_subscriber_growth",
 ] as const;
-const automaticCaptureTypes = new Set([
-  "overview", "top_campaigns", "top_flows", "month_comparison",
-  "campaign_performance", "campaign_metrics", "flow_performance", "flow_metrics", "deliverability",
-  "email_subscriber_growth",
-]);
+
 
 export interface ReportRunnerState {
   required: ChecklistItem[];
@@ -37,9 +33,16 @@ export function getReportRunnerState(report: ReportDraft): ReportRunnerState {
 /** Fresh automatic runs intentionally recapture every supported automatic slot,
  * independently of approval state and of unrelated required manual targets. */
 export function getAutomaticCapturePlan(report: ReportDraft): ChecklistItem[] {
+  // The same per-report contract the API's automatic-run routes accept (no separate extension list to drift).
+  const supported = automaticRunSectionsFor(report);
   return buildReportChecklist(report)
-    .filter(({ screenshotType }) => screenshotType !== null && automaticCaptureTypes.has(screenshotType))
+    .filter(({ screenshotType }) => screenshotType !== null && supported.includes(screenshotType))
     .sort((left, right) => runnerIndex(left.section) - runnerIndex(right.section));
+}
+
+/** A resume captures only the automatic sections that are missing or stale; saved sections are kept (never recaptured). */
+export function getAutomaticResumeQueue(report: ReportDraft): ChecklistItem[] {
+  return getAutomaticCapturePlan(report).filter(({ state }) => state === "missing" || state === "stale");
 }
 
 function runnerIndex(section: ChecklistItem["section"]): number {

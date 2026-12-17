@@ -20,6 +20,8 @@ export interface DraftRow extends QueryResultRow {
   report_type?: "monthly" | "weekly";
   /** Report-time conversion metric + Klaviyo account; NULL on reports created before client onboarding. */
   client_setup_snapshot?: unknown;
+  /** Weekly-v2 content (template version + Next week's Plan); NULL on monthly and pre-weekly-v2 rows (migration 010). */
+  weekly_content?: unknown;
 }
 
 interface HistoryRow extends QueryResultRow {
@@ -45,9 +47,9 @@ export class PostgresReportDraftRepository implements ReportDraftRepository {
           INSERT INTO report_drafts (
             id, client_id, client_name, client_timezone, client_currency, report_year, report_month,
             period_start, period_end, previous_period_start, previous_period_end, status, sections,
-            screenshots, validation, version, created_at, updated_at, client_setup_snapshot, report_type
+            screenshots, validation, version, created_at, updated_at, client_setup_snapshot, report_type, weekly_content
           ) VALUES (
-            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20
+            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21
           ) RETURNING *
         `, draftValues(parsed));
         const stored = parseDraftRow(requireRow(result.rows[0]));
@@ -259,7 +261,7 @@ async function updateDraft(db: Queryable, draft: ReportDraft, expectedVersion: n
       client_name = $2, client_timezone = $3, client_currency = $4,
       period_start = $5, period_end = $6, previous_period_start = $7, previous_period_end = $8,
       status = $9, sections = $10, screenshots = $11, validation = $12,
-      version = version + 1, updated_at = $13
+      version = version + 1, updated_at = $13, weekly_content = $20
     WHERE id = $1 AND version = $14
       AND client_id = $15 AND report_year = $16 AND report_month = $17 AND created_at = $18
       AND report_type = $19 AND (report_type = 'monthly' OR (period_start = $5 AND period_end = $6))
@@ -269,6 +271,7 @@ async function updateDraft(db: Queryable, draft: ReportDraft, expectedVersion: n
     draft.period.startDate, draft.period.endDate, draft.period.previousStartDate, draft.period.previousEndDate,
     draft.status, JSON.stringify(draft.sections), JSON.stringify(draft.screenshots), JSON.stringify(draft.validation), draft.updatedAt, expectedVersion,
     draft.client.id, draft.reportMonth.year, draft.reportMonth.month, draft.createdAt, reportTypeOf(draft),
+    weeklyContentValue(draft),
   ]);
   if (result.rows[0]) return parseDraftRow(result.rows[0]);
   const current = await db.query<DraftRow>("SELECT * FROM report_drafts WHERE id = $1", [draft.id]);
@@ -306,7 +309,13 @@ function draftValues(draft: ReportDraft): unknown[] {
     JSON.stringify(draft.screenshots), JSON.stringify(draft.validation), draft.version, draft.createdAt, draft.updatedAt,
     draft.client.conversionMetric || draft.client.klaviyoAccount ? JSON.stringify({ conversionMetric: draft.client.conversionMetric ?? null, klaviyoAccount: draft.client.klaviyoAccount ?? null }) : null,
     reportTypeOf(draft),
+    weeklyContentValue(draft),
   ];
+}
+
+/** Only weekly reports carry weekly content; monthly rows always store NULL (also enforced by a CHECK constraint). */
+function weeklyContentValue(draft: ReportDraft): string | null {
+  return reportTypeOf(draft) === "weekly" && draft.weeklyContent ? JSON.stringify(draft.weeklyContent) : null;
 }
 
 export function parseDraftRow(row: DraftRow): ReportDraft {
@@ -314,6 +323,7 @@ export function parseDraftRow(row: DraftRow): ReportDraft {
     id: row.id, client: { id: row.client_id, name: row.client_name, timezone: row.client_timezone, currency: row.client_currency?.trim() ?? null, ...clientSnapshot(row.client_setup_snapshot) },
     // Monthly rows carry no reportType key, so they parse exactly as before weekly reports existed.
     ...(row.report_type === "weekly" ? { reportType: "weekly" as const } : {}),
+    ...(row.report_type === "weekly" && row.weekly_content !== null && row.weekly_content !== undefined ? { weeklyContent: row.weekly_content } : {}),
     reportMonth: { year: row.report_year, month: row.report_month },
     period: { startDate: calendarDate(row.period_start), endDate: calendarDate(row.period_end), previousStartDate: calendarDate(row.previous_period_start), previousEndDate: calendarDate(row.previous_period_end) },
     status: row.status, sections: row.sections, screenshots: row.screenshots, validation: row.validation,

@@ -1,5 +1,6 @@
 import { COVER_METRICS, type ReportSectionKey } from "@tention/report-schema";
-import type { ReportDocumentModel, ReportDocumentSection } from "./report-document.js";
+import { ReportDocumentError, type ReportDocumentModel, type ReportDocumentSection } from "./report-document.js";
+import { renderWeeklyGoogleDocHtml } from "./weekly/weekly-report-renderer.js";
 
 /**
  * Editable Google Doc copy of a report, rendered from the same validated ReportDocumentModel as the canonical PDF:
@@ -22,15 +23,16 @@ export const GOOGLE_DOC_SECTION_ORDER: ReadonlyArray<{ key: ReportSectionKey; ti
 /** Google Docs' default page is 8.5in wide with 1in margins: 6.5in of content at 96 px/in. */
 const DOC_CONTENT_WIDTH_PX = 624;
 
-/** Weekly titles: the same sections, named for a week (the comparison is with the previous seven days). */
-const WEEKLY_TITLES: Partial<Record<ReportSectionKey, string>> = { month_comparison: "Previous Week Comparison", executive_summary: "Klaviyo Performance", top_campaigns: "Top Campaigns", top_flows: "Top Flows" };
-
 export function renderReportGoogleDocHtml(model: ReportDocumentModel): string {
-  const weekly = model.reportType === "weekly";
+  // Weekly reports have their own Doc, composed from the same weekly section registry as their PDF.
+  if (model.reportType === "weekly") {
+    if (!model.weekly) throw new ReportDocumentError("REPORT_TEMPLATE_RETIRED", "This weekly report was generated with the retired weekly-v1 format; its Google Doc is not rewritten.");
+    return renderWeeklyGoogleDocHtml(model.weekly);
+  }
   const sections = new Map(model.pages.flatMap((page) => page.sections).map((section) => [section.key, section] as const));
   const ordered: Array<{ title: string; section: ReportDocumentSection }> = GOOGLE_DOC_SECTION_ORDER.flatMap(({ key, title }) => {
     const section = sections.get(key);
-    return section ? [{ title: (weekly ? WEEKLY_TITLES[key] : undefined) ?? title, section }] : [];
+    return section ? [{ title, section }] : [];
   });
   // Any other enabled section the report contains follows the ten core sections, so nothing approved is dropped.
   const core = new Set(GOOGLE_DOC_SECTION_ORDER.map(({ key }) => key));
@@ -50,16 +52,6 @@ export function renderReportGoogleDocHtml(model: ReportDocumentModel): string {
     `${block.heading ? `<h3>${escape(block.heading)}</h3>` : ""}${block.paragraphs.map((paragraph) => `<p>${escape(paragraph)}</p>`).join("")}`).join("");
   const plan = model.content.nextMonthPlan ? `<h3>Next Month's Plan</h3>${model.content.nextMonthPlan.body.split(/\n{2,}/).map((paragraph) => `<p>${escape(paragraph)}</p>`).join("")}` : "";
 
-  if (weekly) {
-    return `<!doctype html><html><head><meta charset="utf-8"><title>${escape(model.clientName)} - Weekly Report - ${escape(model.reportMonthLabel)}</title></head><body>`
-      + `<p style="text-align:right"><b>WEEKLY PERFORMANCE REPORT</b></p>`
-      + `<h1>${escape(model.clientName)}</h1>`
-      + `<p>Period: <b>${escape(model.reportingPeriodLabel)}</b></p><p>Previous Period: <b>${escape(model.previousComparisonPeriodLabel)}</b></p>`
-      + (model.cover.ok ? COVER_METRICS.map(({ key, label }) => `<p>${escape(label)}: <b>${escape(model.cover.ok ? model.cover.cover.metrics[key].formatted : "")}</b></p>`).join("") : "")
-      + body
-      + `<h2>Weekly Wins, Opportunities and Next Actions</h2>${analysis}${analysis ? "" : "<p>Add this week's wins, opportunities and next actions here.</p>"}`
-      + `</body></html>`;
-  }
   return `<!doctype html><html><head><meta charset="utf-8"><title>${escape(model.clientName)} - ${escape(model.reportMonthLabel)}</title></head><body>`
     // Cover, as in the PDF: the report title and full period at the top right, the client name large on the left,
     // then the same verified Business performance summary values with the values in bold, as editable text.

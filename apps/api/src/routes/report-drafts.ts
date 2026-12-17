@@ -1,19 +1,20 @@
 import {
   applyAutomatedValidation, applyClientProfileCurrency, applyReportEvent, createReportDraft, createWeeklyReportDraft, finalGenerationDataBlockers, ReportDomainError, ReportPersistenceError,
   replacementInvalidatesCaptureReview, replaceScreenshotAndInvalidateCaptureReview,
-  upsertScreenshotMetadata, validateReportDraft, type ClientDeletionRepository, type ClientReportTargetsRepository, type ReportDraftRepository, type ReportEvent,
+  upsertScreenshotMetadata, validateReportDraft, setWeeklyNextWeekPlan, withCurrentWeeklyTemplate, type ClientDeletionRepository, type ClientReportTargetsRepository, type ReportDraftRepository, type ReportEvent,
 } from "@tention/report-domain";
 import {
   clientReportSnapshot, clientSetupBlockers, type ClientSetupBlocker,
   reportMonthSchema, screenshotRecordSchema, screenshotSourceProofSchema, screenshotTypeSchema, sectionConfigurationSchema,
   capturedReportPeriodSchema, isoDateSchema, reportTypeOf, reportTypeSchema,
+  reportCaptureSpecByScreenshotType, reportCaptureTypes, weeklySummary, isLegacyWeeklyReport, WEEKLY_NEXT_WEEK_PLAN_MAX_LENGTH, type WeeklySummaryIssue,
 } from "@tention/report-schema";
 import type { FastifyPluginAsync, FastifyReply } from "fastify";
 import { z, ZodError } from "zod";
 import { inspectPng } from "../storage/png.js";
 import { ScreenshotStorageError, type ScreenshotStorage } from "../storage/screenshot-storage.js";
 import { PdfArtifactStorageError, type PdfArtifactStorage } from "../storage/pdf-artifact-storage.js";
-import { buildReportDocumentModel, ReportDocumentError, renderReportHtml, type ReportDocumentModel } from "../reports/report-document.js";
+import { buildReportDocumentModel, pdfPageFor, ReportDocumentError, renderReportHtml, type ReportDocumentModel } from "../reports/report-document.js";
 import { PdfRendererError, type PdfRenderer } from "../reports/pdf-renderer.js";
 import { createHash } from "node:crypto";
 import { createScreenshotSourceProof, matchesReportCaptureSpec, reportCover, type CoverIssue } from "@tention/report-schema";
@@ -343,8 +344,10 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
       if (reportTypeOf(draft) === "weekly" && (headers["x-expected-period-start"] !== draft.period.startDate || headers["x-expected-period-end"] !== draft.period.endDate)) return reply.code(409).send({ error: "REPORT_PERIOD_MISMATCH", message: "This capture was made for another reporting week; it was not saved." });
       ensureExpectedVersion(draft.version, headers["x-expected-version"]);
       if (draft.status === "generating") return reply.code(409).send({ error: "REPORT_GENERATING", message: "A final report is being generated; captures cannot change now." });
-      const spec = REPORT_CAPTURE_SPEC_V1.find((entry) => entry.screenshotType === routeType);
-      const sectionState = spec ? draft.sections[spec.key] : undefined;
+      // Each report accepts exactly its own capture contract: monthly its enabled automatic sections (unchanged), weekly
+      // the weekly contract. A weekly-only capture is never accepted on a monthly report, nor a monthly-only one on a weekly report.
+      const spec = reportCaptureTypes(draft).includes(routeType) ? reportCaptureSpecByScreenshotType[routeType] : undefined;
+      const sectionState = spec ? (reportTypeOf(draft) === "weekly" ? "required" : draft.sections[spec.key]) : undefined;
       if (!spec || spec.automationStatus !== "auto" || sectionState === undefined || sectionState === "disabled") {
         return reply.code(409).send({ error: "AUTOMATIC_SECTION_NOT_ENABLED", message: `${routeType} is not an enabled automatic section of this report.` });
       }
@@ -449,6 +452,7 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
     try {
       const draft = await requirePreviewableDraft(options.repository, request.params.id);
       const model = await buildReportDocumentModel(draft, options.screenshotStorage, options.now());
+      if (model.legacyWeekly) return reply.code(409).send({ error: "REPORT_TEMPLATE_RETIRED", message: "This weekly report was generated with the retired weekly-v1 format. Its stored PDF is kept unchanged; open the PDF instead." });
       return reply.type("text/html; charset=utf-8").header("cache-control", "no-store").header("content-security-policy", "default-src 'none'; img-src data:; style-src 'unsafe-inline'").send(renderReportHtml(model));
     } catch (error) { return sendError(reply, error); }
   });
@@ -564,10 +568,12 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
       const dataBlockers = finalGenerationDataBlockers(draft, (await options.clientReportTargetsRepository.get(draft.client.id)).profile);
       if (dataBlockers.length) return reply.code(409).send({ error: "REPORT_DATA_DEFINITION_INCOMPLETE", message: `Final report generation is blocked: ${dataBlockers.map(({ message }) => message).join(" ")}`, blockers: dataBlockers });
       if (!model.cover.ok) return coverBlocked(reply, model.cover.issues);
-      const started = applyReportEvent(draft, "START_GENERATION", { now: options.now() });
+      if (model.weekly && !model.weekly.summary.ok) return weeklySummaryBlocked(reply, model.weekly.summary.issues);
+      // A weekly report records the template it is generated with (weekly-v2), so its artifact is always found again.
+      const started = applyReportEvent(withCurrentWeeklyTemplate(draft), "START_GENERATION", { now: options.now() });
       const generating = await options.repository.saveWithLifecycleEvent(started, expectedVersion, "START_GENERATION");
       let pdf: Buffer;
-      try { pdf = await options.pdfRenderer.render(renderReportHtml(model)); }
+      try { const page = pdfPageFor(model); pdf = await (page ? options.pdfRenderer.render(renderReportHtml(model), page) : options.pdfRenderer.render(renderReportHtml(model))); }
       catch {
         const failed = applyReportEvent(generating, "GENERATION_FAILED", { now: options.now() });
         await options.repository.saveWithLifecycleEvent(failed, generating.version, "GENERATION_FAILED");
@@ -630,6 +636,10 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
       // The cover values must be verified before the report changes state; nothing is saved or rendered otherwise.
       const cover = reportCover(validated);
       if (!cover.ok) return coverBlocked(reply, cover.issues);
+      if (reportTypeOf(validated) === "weekly" && !isLegacyWeeklyReport(validated)) {
+        const summary = weeklySummary(validated);
+        if (!summary.ok) return weeklySummaryBlocked(reply, summary.issues);
+      }
       draft = await options.repository.saveWithLifecycleEvent(validated, draft.version, "AUTO_VALIDATE");
       return await generateFinal(reply, draft, draft.version);
     } catch (error) { return sendError(reply, error); }
@@ -647,6 +657,11 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
     return targets;
   }
 
+  /** The weekly summary cannot be trusted (a missing value or a share that disagrees with the verified dollars): change nothing. */
+  function weeklySummaryBlocked(reply: FastifyReply, issues: readonly WeeklySummaryIssue[]) {
+    return reply.code(409).send({ error: "REPORT_WEEKLY_SUMMARY_UNVERIFIED", message: `Weekly report generation is blocked until the Weekly Summary is verified: ${issues.map(({ metric, message }) => metric ? `${metric} — ${message}` : message).join(" ")}`, issues });
+  }
+
   /** The front cover cannot be trusted: say exactly which value failed, and change nothing. */
   function coverBlocked(reply: FastifyReply, issues: readonly CoverIssue[]) {
     return reply.code(409).send({ error: "REPORT_COVER_METRICS_UNVERIFIED", message: `Final report generation is blocked until the cover values are verified: ${issues.map(({ metric, message }) => metric ? `${metric} — ${message}` : message).join(" ")}`, issues });
@@ -661,13 +676,15 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
 
   /** Re-reads every enabled automatic capture's stored PNG; any mismatch fails closed with the section named. */
   async function verifyAutomaticCaptureBytes(draft: ReportDraft): Promise<ScreenshotType[]> {
-    const automatic = new Set(REPORT_CAPTURE_SPEC_V1.filter((spec) => spec.automationStatus === "auto" && spec.screenshotType && draft.sections[spec.key] !== undefined && draft.sections[spec.key] !== "disabled").map((spec) => spec.screenshotType as ScreenshotType));
+    const automatic = reportTypeOf(draft) === "weekly" && !isLegacyWeeklyReport(draft)
+      ? new Set(reportCaptureTypes(draft))
+      : new Set(REPORT_CAPTURE_SPEC_V1.filter((spec) => spec.automationStatus === "auto" && spec.screenshotType && draft.sections[spec.key] !== undefined && draft.sections[spec.key] !== "disabled").map((spec) => spec.screenshotType as ScreenshotType));
     const verified: ScreenshotType[] = [];
     for (const type of automatic) {
       const shot = draft.screenshots.find((candidate) => candidate.type === type);
       if (!shot) throw new ReportDomainError("REQUIRED_SCREENSHOT_MISSING", `Automatic capture ${type} is missing; nothing was generated.`);
       if (shot.approved) continue;
-      if (shot.captureOrigin !== "live_acceptance_import" || !shot.storageKey || !shot.sha256 || !shot.byteSize || !shot.periodConfirmed || !shot.sourceProof || draft.sections[screenshotSectionMapping[type]] === "disabled") {
+      if (shot.captureOrigin !== "live_acceptance_import" || !shot.storageKey || !shot.sha256 || !shot.byteSize || !shot.periodConfirmed || !shot.sourceProof || (reportTypeOf(draft) !== "weekly" && draft.sections[screenshotSectionMapping[type]] === "disabled")) {
         throw new ReportDomainError("REPORT_VALIDATION_FAILED", `Automatic capture ${type} has no verified saved evidence; nothing was generated.`);
       }
       const stored = await options.screenshotStorage.get(shot.storageKey);
@@ -680,6 +697,26 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
     }
     return verified;
   }
+
+  /**
+   * Weekly-v2 only: sets or clears the optional Next week's Plan before the weekly report is generated. Empty text
+   * clears it; an empty plan never blocks generation. The account manager's text is stored as entered (trimmed).
+   */
+  const weeklyPlanRequestSchema = z.object({ expectedVersion: z.number().int().positive(), nextWeekPlan: z.string().max(WEEKLY_NEXT_WEEK_PLAN_MAX_LENGTH + 1_000).nullable() }).strict();
+  app.put<{ Params: { id: string } }>("/report-drafts/:id/weekly-plan", async (request, reply) => {
+    try {
+      const body = weeklyPlanRequestSchema.parse(request.body);
+      const draft = await options.repository.getById(request.params.id);
+      if (!draft) return reply.code(404).send({ error: "REPORT_NOT_FOUND" });
+      ensureExpectedVersion(draft.version, body.expectedVersion);
+      const updated = setWeeklyNextWeekPlan(draft, body.nextWeekPlan, { now: options.now() });
+      if (updated === draft) return draft;
+      return await options.repository.save(updated, draft.version);
+    } catch (error) {
+      if (error instanceof ReportDomainError && error.code === "WEEKLY_CONTENT_INVALID") return reply.code(409).send({ error: error.code, message: error.message });
+      return sendError(reply, error);
+    }
+  });
 
   app.post<{ Params: { id: string } }>("/report-drafts/:id/events", async (request, reply) => {
     try {
@@ -728,7 +765,7 @@ function sendError(reply: FastifyReply, error: unknown) {
     return reply.code(status).send({ error: error.code, message: status === 500 ? "PDF artifact storage is unavailable." : error.message });
   }
   if (error instanceof ReportMonthMismatchError) return reply.code(409).send({ error: error.code, message: error.message, mismatches: error.mismatches });
-  if (error instanceof ReportDocumentError) return reply.code(400).send({ error: error.code, message: error.message });
+  if (error instanceof ReportDocumentError) return reply.code(error.code === "REPORT_TEMPLATE_RETIRED" ? 409 : 400).send({ error: error.code, message: error.message });
   if (error instanceof PdfRendererError) return reply.code(500).send({ error: "PDF_GENERATION_FAILED", message: "PDF generation failed. Please retry." });
   if (error instanceof ReportDomainError) {
     return reply.code(400).send({ error: error.code, message: error.message, validation: error.validation });

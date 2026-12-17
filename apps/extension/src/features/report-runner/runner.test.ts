@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { createScreenshotSourceProof, type ReportDraft } from "@tention/report-schema";
-import { getAutomaticCapturePlan, getReportRunnerState } from "./runner.js";
+import { automaticRunSectionsFor, createScreenshotSourceProof, MONTHLY_AUTOMATIC_RUN_SECTIONS, WEEKLY_SECTION_CONFIGURATION, type ReportDraft, type ScreenshotType } from "@tention/report-schema";
+import { getAutomaticCapturePlan, getAutomaticResumeQueue, getReportRunnerState } from "./runner.js";
 
 const draft = (screenshots: ReportDraft["screenshots"] = []): ReportDraft => ({
   id: "11111111-1111-4111-8111-111111111111",
@@ -87,5 +87,34 @@ describe("report runner", () => {
       "campaign_performance", "campaign_metrics", "flow_performance", "flow_metrics", "deliverability",
     ]);
     expect(getAutomaticCapturePlan(report).slice(0, 3).map(({ state }) => state)).toEqual(["approved", "missing", "approved"]);
+  });
+});
+
+describe("weekly-v2 automatic plan and resume", () => {
+  const period = { startDate: "2026-12-08", endDate: "2026-12-14", previousStartDate: "2026-12-01", previousEndDate: "2026-12-07" };
+  const weekly = (screenshots: ReportDraft["screenshots"] = []): ReportDraft => ({ ...draft(screenshots), reportType: "weekly", reportMonth: { year: 2026, month: 12 }, period, sections: { ...WEEKLY_SECTION_CONFIGURATION }, weeklyContent: { templateVersion: "tention-weekly-v2", nextWeekPlan: null } });
+  const saved = (type: ScreenshotType): ReportDraft["screenshots"][number] => ({
+    id: "44444444-4444-4444-8444-444444444444", clientId: "smoke", reportMonth: { year: 2026, month: 12 }, reportPeriod: { startDate: period.startDate, endDate: period.endDate }, type,
+    capturedAt: "2026-12-15T12:00:00.000Z", sourceUrl: "https://www.klaviyo.com/dashboard", width: 1403, height: 735, approved: false, approvedAt: null, periodConfirmed: true, captureOrigin: "live_acceptance_import",
+    storageKey: "reports/week.png", mimeType: "image/png", byteSize: 10, sha256: "b".repeat(64), sourceProof: createScreenshotSourceProof(type, period),
+  });
+
+  it("drift guard: the runner plans exactly the sections the backend's automatic-run contract accepts, in capture order", () => {
+    expect(getAutomaticCapturePlan(weekly()).map(({ screenshotType }) => screenshotType)).toEqual(["overview", "previous_period_overview", "top_flows", "top_campaigns"]);
+    expect(new Set(getAutomaticCapturePlan(weekly()).map(({ screenshotType }) => screenshotType))).toEqual(new Set(automaticRunSectionsFor(weekly())));
+    expect(getAutomaticCapturePlan(weekly()).map(({ label }) => label)).toEqual(["Overview - Current Week", "Overview - Previous Week", "Top Flows", "Top Campaigns"]);
+  });
+
+  it("resumes at Previous Week when Current Week is already saved: Current Week is never recaptured", () => {
+    const queue = getAutomaticResumeQueue(weekly([saved("overview")]));
+    expect(queue.map(({ screenshotType }) => screenshotType)).toEqual(["previous_period_overview", "top_flows", "top_campaigns"]);
+    expect(getAutomaticCapturePlan(weekly([saved("overview")])).find(({ screenshotType }) => screenshotType === "overview")?.state).toBe("unapproved");
+  });
+
+  it("Monthly plans are unchanged and never include Previous Week", () => {
+    const plan = getAutomaticCapturePlan(draft()).map(({ screenshotType }) => screenshotType);
+    expect(plan).toEqual(["overview", "top_flows", "top_campaigns"]);
+    expect(plan.every((type) => (MONTHLY_AUTOMATIC_RUN_SECTIONS as readonly string[]).includes(type!))).toBe(true);
+    expect(plan).not.toContain("previous_period_overview");
   });
 });

@@ -4,8 +4,9 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ReportDraftRepository } from "@tention/report-domain";
-import { createReportDraft, InMemoryReportDraftRepository, upsertScreenshotMetadata } from "@tention/report-domain";
-import { createScreenshotSourceProof, screenshotRecordSchema } from "@tention/report-schema";
+import { createReportDraft, createWeeklyReportDraft, InMemoryReportDraftRepository, upsertScreenshotMetadata } from "@tention/report-domain";
+import { ALL_AUTOMATIC_RUN_SECTIONS, automaticRunSectionsFor, createScreenshotSourceProof, MONTHLY_AUTOMATIC_RUN_SECTIONS, reportCaptureSpecByScreenshotType, screenshotRecordSchema, WEEKLY_CAPTURE_TYPES } from "@tention/report-schema";
+import { REFERENCE_PREVIOUS_WEEK_EVIDENCE } from "../test-support/business-performance.js";
 import { buildApp } from "../app.js";
 import { InMemoryPdfArtifactStorage } from "../storage/pdf-artifact-storage.js";
 import { InMemoryScreenshotStorage } from "../storage/screenshot-storage.js";
@@ -294,5 +295,99 @@ describe("Section 10 and the retired List Growth route", () => {
     await repository.save({ ...report, sections: { ...report.sections, email_subscriber_growth: "required" }, version: 2 }, 1);
     expect((await app.inject({ method: "POST", url, payload: { ...pass, diagnostics: { ...pass.diagnostics, sourceProof: createScreenshotSourceProof("email_subscriber_growth", period) } } })).statusCode).toBe(409);
     expect((await app.inject({ method: "POST", url, payload: pass })).statusCode).toBe(200);
+  });
+});
+
+/**
+ * Live run (Weekly Dec 8–14, 2026): the extension's weekly-v2 runner reached Overview - Previous Week and the diagnostics
+ * bridge refused it with "Section is not part of the supported automatic run" — a stale Monthly-only section list. The
+ * bridge now accepts exactly the shared per-report contract (automaticRunSectionsFor).
+ */
+describe("weekly-v2 automatic-run diagnostics contract", () => {
+  const now = new Date("2026-12-16T15:00:00.000Z");
+  const client = { id: "alpha-goods", name: "Alpha Goods", timezone: "America/New_York", currency: "USD" };
+  const png = (width: number) => { const bytes = Buffer.alloc(25); Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(bytes); bytes.writeUInt32BE(13, 8); bytes.write("IHDR", 12, "ascii"); bytes.writeUInt32BE(width, 16); bytes.writeUInt32BE(735, 20); return bytes; };
+  const running = (startedAt: string) => ({ status: "running", attemptNumber: 1, startedAt, finishedAt: null, durationMs: null, expectedUrl: null, observedUrl: null, expectedSourceIdentity: null, observedSourceIdentity: null, expectedPeriod: null, observedPeriod: null, expectedSemanticCard: null, expectedView: null, visibleControls: [], usableRowCount: null, screenshotResult: "pending", sourceProofResult: "pending", sha256: null, errorCode: null, errorMessage: null, diagnostics: null });
+  async function setup(kind: "weekly" | "monthly") {
+    const root = await mkdtemp(join(tmpdir(), `tention-${kind}-run-`)); temporaryRoots.push(root);
+    const repository = new InMemoryReportDraftRepository();
+    const report = kind === "weekly"
+      ? createWeeklyReportDraft({ client, periodStart: "2026-12-08" }, { now })
+      : createReportDraft({ client, reportMonth: { year: 2026, month: 11 }, sections: { executive_summary: "required", top_campaigns: "required", top_flows: "required" } }, { now });
+    await repository.create(report);
+    const app = buildApp({ repository, enableLocalDevelopmentImports: true, localImportRequiresPersistentStorage: true, repositoryRoot: root }); apps.push(app);
+    const start = (runId: string, extra: Record<string, unknown> = {}) => app.inject({ method: "POST", url: "/api/v1/dev/automatic-capture-runs", payload: { runId, reportId: report.id, clientId: client.id, reportMonth: report.reportMonth, startedAt: now.toISOString(), ...extra } });
+    const section = (runId: string, type: string, body: Record<string, unknown>) => app.inject({ method: "POST", url: `/api/v1/dev/automatic-capture-runs/${runId}/sections/${type}`, payload: body });
+    const evidence = (runId: string, type: string, bytes: Buffer) => app.inject({ method: "PUT", url: `/api/v1/dev/automatic-capture-runs/${runId}/sections/${type}/evidence/capture?attempt=1`, headers: { "content-type": "image/png" }, payload: bytes });
+    return { app, report, start, section, evidence };
+  }
+
+  it("the shared registry: weekly-v2 runs exactly its four captures, Monthly runs its unchanged ten, and Previous Week is weekly-only", () => {
+    expect(WEEKLY_CAPTURE_TYPES).toEqual(["overview", "previous_period_overview", "top_campaigns", "top_flows"]);
+    expect(MONTHLY_AUTOMATIC_RUN_SECTIONS).toEqual(["overview", "top_campaigns", "top_flows", "month_comparison", "campaign_performance", "campaign_metrics", "flow_performance", "flow_metrics", "deliverability", "email_subscriber_growth"]);
+    expect(MONTHLY_AUTOMATIC_RUN_SECTIONS).not.toContain("previous_period_overview");
+    expect(automaticRunSectionsFor(createWeeklyReportDraft({ client, periodStart: "2026-12-08" }, { now }))).toEqual(WEEKLY_CAPTURE_TYPES);
+    // Every weekly section has a capture specification the bridge can verify a pass against.
+    for (const type of ALL_AUTOMATIC_RUN_SECTIONS) expect(reportCaptureSpecByScreenshotType[type]?.automationStatus, type).toBe("auto");
+  });
+
+  it("drift guard: every section of the weekly automatic capture registry is acknowledged by the backend diagnostics routes", async () => {
+    const { report, start, section, evidence } = await setup("weekly");
+    const runId = "7c1f6f43-58a8-4a8f-9a55-1b8f0e1f0c01";
+    expect((await start(runId)).statusCode).toBe(201);
+    for (const [index, type] of automaticRunSectionsFor(report).entries()) {
+      const acknowledged = await section(runId, type, running(now.toISOString()));
+      expect(acknowledged.statusCode, `${type}: ${acknowledged.body}`).toBe(200);
+      expect(acknowledged.json()).toMatchObject({ runId, section: type, status: "running", attemptNumber: 1 });
+      expect((await evidence(runId, type, png(1400 + index))).statusCode, type).toBe(200);
+      const failed = await section(runId, type, { ...running(now.toISOString()), status: "fail", finishedAt: now.toISOString(), durationMs: 5, errorCode: "AUTOMATIC_CAPTURE_FAILED", errorMessage: "failed", screenshotResult: "not_available", sourceProofResult: "not_created_or_unverified" });
+      expect(failed.statusCode, type).toBe(200);
+    }
+    // A resume that skips the saved Current Week and plans the other three is accepted.
+    expect((await start("7c1f6f43-58a8-4a8f-9a55-1b8f0e1f0c02", { mode: "resume", plannedSections: ["previous_period_overview", "top_flows", "top_campaigns"] })).statusCode).toBe(201);
+  });
+
+  it("passes Previous Week only on the previous seven days, never on the current week", async () => {
+    const { report, start, section, evidence } = await setup("weekly");
+    expect(report.period).toEqual({ startDate: "2026-12-08", endDate: "2026-12-14", previousStartDate: "2026-12-01", previousEndDate: "2026-12-07" });
+    const runId = "7c1f6f43-58a8-4a8f-9a55-1b8f0e1f0c03"; const startedAt = now.toISOString();
+    expect((await start(runId)).statusCode).toBe(201);
+    const bytes = png(1403); const sha256 = createHash("sha256").update(bytes).digest("hex");
+    expect((await section(runId, "previous_period_overview", running(startedAt))).statusCode).toBe(200);
+    expect((await evidence(runId, "previous_period_overview", bytes)).statusCode).toBe(200);
+    const identity = "klaviyo-home|business-performance-summary|previous-period";
+    const previousWeek = { startDate: "2026-12-01", endDate: "2026-12-07" }; const currentWeek = { startDate: "2026-12-08", endDate: "2026-12-14" };
+    const pass = { ...running(startedAt), status: "pass", finishedAt: startedAt, durationMs: 20, expectedUrl: "https://www.klaviyo.com/dashboard", observedUrl: "https://www.klaviyo.com/dashboard", expectedSourceIdentity: identity, observedSourceIdentity: identity, expectedPeriod: previousWeek, observedPeriod: "Dec 1, 2026 - Dec 7, 2026", screenshotResult: "fresh_semantic_crop_saved", sourceProofResult: "PASS", sha256,
+      diagnostics: { sourceProof: createScreenshotSourceProof("previous_period_overview", report.period, undefined, null, null, REFERENCE_PREVIOUS_WEEK_EVIDENCE), observedPeriodProof: previousWeek } };
+    // The current week's page, a monthly identity, or a current-week expectation never passes as Previous Week.
+    expect((await section(runId, "previous_period_overview", { ...pass, expectedPeriod: currentWeek, diagnostics: { ...pass.diagnostics, observedPeriodProof: currentWeek } })).json()).toMatchObject({ error: "AUTOMATIC_RUN_PASS_NOT_VERIFIED" });
+    expect((await section(runId, "previous_period_overview", { ...pass, diagnostics: { ...pass.diagnostics, observedPeriodProof: currentWeek } })).json()).toMatchObject({ error: "AUTOMATIC_RUN_PASS_NOT_VERIFIED" });
+    const monthlyIdentity = "klaviyo-home|business-performance-summary|default";
+    expect((await section(runId, "previous_period_overview", { ...pass, expectedSourceIdentity: monthlyIdentity, observedSourceIdentity: monthlyIdentity })).json()).toMatchObject({ error: "AUTOMATIC_RUN_PASS_NOT_VERIFIED" });
+    const accepted = await section(runId, "previous_period_overview", pass);
+    expect(accepted.statusCode, accepted.body).toBe(200);
+    expect(accepted.json()).toMatchObject({ section: "previous_period_overview", status: "pass", attemptNumber: 1 });
+  });
+
+  it("a weekly run refuses Monthly-only sections; a Monthly run refuses Previous Week everywhere", async () => {
+    const weekly = await setup("weekly");
+    const weeklyRun = "7c1f6f43-58a8-4a8f-9a55-1b8f0e1f0c04";
+    expect((await weekly.start(weeklyRun)).statusCode).toBe(201);
+    for (const type of ["deliverability", "month_comparison", "email_subscriber_growth"]) {
+      expect((await weekly.section(weeklyRun, type, running(now.toISOString()))).json(), type).toMatchObject({ error: "INVALID_AUTOMATIC_RUN_SECTION" });
+    }
+    expect((await weekly.start("7c1f6f43-58a8-4a8f-9a55-1b8f0e1f0c05", { mode: "resume", plannedSections: ["deliverability"] })).json()).toMatchObject({ error: "INVALID_AUTOMATIC_RUN_SECTION" });
+    // Another client's identity never starts a run on this weekly report.
+    expect((await weekly.start("7c1f6f43-58a8-4a8f-9a55-1b8f0e1f0c06", { clientId: "another-client" })).json()).toMatchObject({ error: "AUTOMATIC_RUN_REPORT_MISMATCH" });
+
+    const monthly = await setup("monthly");
+    const monthlyRun = "7c1f6f43-58a8-4a8f-9a55-1b8f0e1f0c07";
+    expect((await monthly.start(monthlyRun)).statusCode).toBe(201);
+    expect((await monthly.section(monthlyRun, "previous_period_overview", running(now.toISOString()))).json()).toMatchObject({ error: "INVALID_AUTOMATIC_RUN_SECTION" });
+    expect((await monthly.section(monthlyRun, "overview", running(now.toISOString()))).statusCode).toBe(200);
+    expect((await monthly.evidence(monthlyRun, "previous_period_overview", png(1403))).json()).toMatchObject({ error: "INVALID_AUTOMATIC_RUN_EVIDENCE_TARGET" });
+    expect((await monthly.start("7c1f6f43-58a8-4a8f-9a55-1b8f0e1f0c08", { mode: "resume", plannedSections: ["previous_period_overview"] })).json()).toMatchObject({ error: "INVALID_AUTOMATIC_RUN_SECTION" });
+    // A section no report type supports is refused before any run is read.
+    expect((await monthly.section(monthlyRun, "signup_form", running(now.toISOString()))).json()).toMatchObject({ error: "INVALID_AUTOMATIC_RUN_SECTION" });
   });
 });

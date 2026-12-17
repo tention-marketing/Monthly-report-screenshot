@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, type ApiClient } from "@tention/api-client";
 import {
-  CLIENT_SETUP_ITEMS, formatWeeklyPeriodLabel, isValidIanaTimeZone, klaviyoAccountDisplayName, KLAVIYO_SUBSCRIBER_GROWTH_URL, parseKlaviyoMetricUrl, parseProviderMetricId, parseSubscriberGrowthSourceUrl,
+  CLIENT_SETUP_ITEMS, formatWeeklyRange, isValidIanaTimeZone, klaviyoAccountDisplayName, KLAVIYO_SUBSCRIBER_GROWTH_URL, parseKlaviyoMetricUrl, parseProviderMetricId, parseSubscriberGrowthSourceUrl,
   type ClientReportTargetsInput, type ClientSetupBlocker, type ClientSetupItemKey, type ClientSetupStatus, type ClientSetupSummary, type ReportDraft, type ReportMonth,
 } from "@tention/report-schema";
 import type { BusinessReviewDiscoveryRequest, BusinessReviewDiscoveryResult } from "../klaviyo-navigation/business-review-discovery.js";
@@ -690,7 +690,7 @@ function CreateMonthlyReport({ api, clientId, parentLabel, now, onBack, onCreate
   async function create() {
     if (!summary || !canCreate) return;
     setBusy(true); setError(null); setDuplicate(null);
-    const label = weekly && period ? formatWeeklyPeriodLabel(period.startDate, period.endDate) : reportMonth ? formatReportMonth(reportMonth) : "";
+    const label = weekly && period ? formatWeeklyRange(period.startDate, period.endDate, "short") : reportMonth ? formatReportMonth(reportMonth) : "";
     try {
       // The saved client setup is the whole definition: only the period is chosen here. Weekly and monthly reports use
       // the same client configuration.

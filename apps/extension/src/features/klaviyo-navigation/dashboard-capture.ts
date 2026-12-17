@@ -432,6 +432,23 @@ export async function prepareDashboardCaptureDocument(
             }
             return null;
           };
+          // Klaviyo's own printed share beside Campaigns / Flows ("43.78%"): exact displayed text, exactly one per label.
+          // Additive: a missing share never fails this card (monthly ignores it; weekly-v2 requires and cross-checks it).
+          const PERCENT = /^\d{1,3}(?:\.\d{1,2})?\s?%$/;
+          const percentLeaves = all.filter((element) => PERCENT.test(textOf(element)) && !Array.from(element.children).some((child) => PERCENT.test(textOf(child))));
+          const shareBeside = (key: string) => {
+            const labels = labelled.filter((leaf) => labelKey(leaf) === key);
+            const found = new Set<string>();
+            for (const label of labels) {
+              for (let node: Element | null = label.parentElement, depth = 0; node && node !== card && depth < 4; node = node.parentElement, depth += 1) {
+                if (labelled.filter((other) => node!.contains(other)).length > 1) break;
+                const shares = percentLeaves.filter((leaf) => node!.contains(leaf));
+                if (shares.length === 1) { found.add(textOf(shares[0]!)); break; }
+                if (shares.length > 1) break;
+              }
+            }
+            return found.size === 1 ? [...found][0]! : null;
+          };
           const readout: Record<string, { labels: string[]; values: string[] }> = {};
           const read = (key: string) => {
             const labels = labelled.filter((leaf) => labelKey(leaf) === key);
@@ -445,7 +462,7 @@ export async function prepareDashboardCaptureDocument(
           const issues = Object.keys(names).filter((key) => values[key as keyof typeof values] === null).map((key) => `${names[key]} was not found beside its label on the Business performance summary.`);
           if (!periodText) issues.push("The Business performance summary did not show its period beside the values.");
           if (issues.length) return { evidence: null, issues, readout };
-          return { readout, evidence: { totalRevenue: values.totalRevenue!, totalAttributedRevenue: values.totalAttributedRevenue, emailAttributedRevenue: values.emailAttributedRevenue!, smsAttributedRevenue: values.smsAttributedRevenue, campaignRevenue: values.campaignRevenue!, flowRevenue: values.flowRevenue!, visiblePeriodText: periodText }, issues: [] };
+          return { readout, evidence: { totalRevenue: values.totalRevenue!, totalAttributedRevenue: values.totalAttributedRevenue, emailAttributedRevenue: values.emailAttributedRevenue!, smsAttributedRevenue: values.smsAttributedRevenue, campaignRevenue: values.campaignRevenue!, flowRevenue: values.flowRevenue!, visiblePeriodText: periodText, campaignRevenueShare: shareBeside("campaignRevenue"), flowRevenueShare: shareBeside("flowRevenue") }, issues: [] };
         };
         const findDashboardCard = () => { const found = structuralCard(); return found && hasExpectedPeriod(paintedText(found.card)) ? found : null; };
         const hasMeaningfulBounds = (card: { width: number; height: number }, heading: DOMRect) =>
