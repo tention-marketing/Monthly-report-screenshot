@@ -20,6 +20,9 @@ export async function loadPendingImport(repository: ReportDraftRepository, stora
     || screenshot.captureOrigin !== "live_acceptance_import" || screenshot.approved || screenshot.approvedAt !== null || !screenshot.storageKey
     || screenshot.mimeType !== "image/png" || !screenshot.sha256 || !screenshot.periodConfirmed || !screenshot.sourceProof) throw new Error("No pending live-acceptance screenshot is available for review.");
   const expectedProof = createScreenshotSourceProof(type, draft.period, undefined, null, type === "email_subscriber_growth" ? screenshot.sourceProof.subscriberGrowth ?? null : null, type === "overview" ? screenshot.sourceProof.businessPerformance ?? null : null);
+  // A Klaviyo Home capture keeps the Conversion metric it was verified under; whether that is this report's metric is
+  // checked on its own (homeCaptureMetricIssue), never by rebuilding it here.
+  if (screenshot.sourceProof.conversionMetric) Object.assign(expectedProof, { conversionMetric: screenshot.sourceProof.conversionMetric });
   if (!matchesReportCaptureSpec(type, screenshot.sourceProof) || JSON.stringify(screenshot.sourceProof) !== JSON.stringify(expectedProof)) throw new Error("Imported screenshot source proof or period is stale or invalid.");
   if (draft.screenshots.some((candidate) => candidate.type !== type && candidate.sha256 === screenshot.sha256)) throw new Error("Imported screenshot duplicates another report section.");
   const asset = await storage.get(screenshot.storageKey);

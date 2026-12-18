@@ -2,10 +2,13 @@ import { isolatedSchemaUrl } from "../test-support/isolated-schema.js";
 import { Pool } from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { applyReportEvent, createReportDraft, createWeeklyReportDraft, emptyClientReportTargets, upsertScreenshotMetadata, type ReportEvent } from "@tention/report-domain";
-import { createScreenshotSourceProof, type ReportDraft } from "@tention/report-schema";
+import { createScreenshotSourceProof as baseProof, isHomeCaptureType, type ReportDraft } from "@tention/report-schema";
 import { runMigrations } from "./migrate.js";
 import { PostgresReportDraftRepository } from "./postgres-report-draft-repository.js";
 import { PostgresClientReportTargetsRepository } from "./postgres-client-report-targets-repository.js";
+
+// A verified Klaviyo Home capture records the Conversion metric Home showed; these fixtures' clients use Placed Order.
+const createScreenshotSourceProof = (...args: Parameters<typeof baseProof>) => { const proof = baseProof(...args); return isHomeCaptureType(args[0]) ? { ...proof, conversionMetric: { label: "Placed Order" } } : proof; };
 
 const testUrl = process.env.TEST_DATABASE_URL;
 const isSafeTestUrl = (() => {

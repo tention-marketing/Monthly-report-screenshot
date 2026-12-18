@@ -186,9 +186,9 @@ describe("Tention toolbar activeTab setup", () => {
       await vi.waitFor(() => expect(executeScript.mock.calls.filter(([details]) => (details as { func?: unknown }).func)).toHaveLength(1));
       expect(executeScript.mock.calls[0]![0]).toMatchObject({ target: { tabId: 7, frameIds: [0] }, files: ["injected/period-entry.js"] });
       expect(executeScript).toHaveBeenCalledWith(expect.objectContaining({ target: { tabId: 7, frameIds: [0] }, func: prepareDashboardCaptureDocument, args: [expect.objectContaining({ sectionKey: screenshotType === "overview" ? "executive_summary" : "top_flows" }), period] }));
-      // Top Flows receives the client's verified conversion metric from the request; the Executive Summary descriptor is unchanged.
+      // Every Klaviyo Home section (Executive Summary / Overview and Top Flows) receives the request's verified conversion metric.
       const descriptor = (executeScript.mock.calls.find(([details]) => (details as { func?: unknown }).func)![0] as { args: [Record<string, unknown>] }).args[0];
-      if (screenshotType === "top_flows") expect(descriptor.expectedConversionMetric).toBe("Checkout Success"); else expect(descriptor).not.toHaveProperty("expectedConversionMetric");
+      expect(descriptor.expectedConversionMetric).toBe("Checkout Success");
       expect(executeScript).not.toHaveBeenCalledWith(expect.objectContaining({ func: prepareBusinessReviewCaptureDocument }));
       // Every attempt reloads the Home dashboard fresh, even when the tab already shows it.
       expect(chromeApi.tabs.update).toHaveBeenCalledWith(7, { url: "https://www.klaviyo.com/dashboard" });

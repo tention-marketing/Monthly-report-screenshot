@@ -1,13 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { createReportDraft, InMemoryClientReportTargetsRepository, InMemoryReportDraftRepository, upsertScreenshotMetadata } from "@tention/report-domain";
-import { clientReportTargetsInputSchema, createScreenshotSourceProof, type BusinessPerformanceEvidence, type ReportDraft } from "@tention/report-schema";
+import { clientReportTargetsInputSchema, createScreenshotSourceProof as baseProof, isHomeCaptureType, type BusinessPerformanceEvidence, type ReportDraft } from "@tention/report-schema";
 import { buildApp } from "../app.js";
 import { InMemoryScreenshotStorage } from "../storage/screenshot-storage.js";
 import { InMemoryPdfArtifactStorage } from "../storage/pdf-artifact-storage.js";
 import { SUMMARY_EVIDENCE } from "../test-support/business-performance.js";
 import { buildReportDocumentModel, formatCoverRange, renderCoverHtml, renderReportHtml } from "./report-document.js";
 import { renderReportGoogleDocHtml } from "./report-google-doc.js";
+
+// A verified Klaviyo Home capture records the Conversion metric Home showed; these fixtures' clients use Placed Order.
+const createScreenshotSourceProof = (...args: Parameters<typeof baseProof>) => { const proof = baseProof(...args); return isHomeCaptureType(args[0]) ? { ...proof, conversionMetric: { label: "Placed Order" } } : proof; };
 
 /** The report cover: verified Business performance summary values on page 1 of the PDF and at the top of the Doc. */
 const now = new Date("2026-11-05T12:00:00Z");

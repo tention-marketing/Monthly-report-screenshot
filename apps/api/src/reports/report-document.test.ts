@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { createReportDraft, upsertScreenshotMetadata } from "@tention/report-domain";
-import { createScreenshotSourceProof, screenshotSectionMapping, type ReportDraft, type ScreenshotType, type SectionConfiguration } from "@tention/report-schema";
+import { createScreenshotSourceProof as baseProof, isHomeCaptureType, screenshotSectionMapping, type ReportDraft, type ScreenshotType, type SectionConfiguration } from "@tention/report-schema";
 import { InMemoryScreenshotStorage } from "../storage/screenshot-storage.js";
 import { REPORT_LAYOUT_V1 } from "./report-layout.js";
 import { buildReportDocumentModel, renderReportHtml, type ReportDocumentContent } from "./report-document.js";
+
+// A verified Klaviyo Home capture records the Conversion metric Home showed; these fixtures' clients use Placed Order.
+const createScreenshotSourceProof = (...args: Parameters<typeof baseProof>) => { const proof = baseProof(...args); return isHomeCaptureType(args[0]) ? { ...proof, conversionMetric: { label: "Placed Order" } } : proof; };
 
 const now = new Date("2026-09-09T12:00:00Z");
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9J5c0AAAAASUVORK5CYII=", "base64");

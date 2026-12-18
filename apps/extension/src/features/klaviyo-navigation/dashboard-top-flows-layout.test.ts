@@ -48,7 +48,7 @@ function install(profile: Geometry, rows: Row[], options: { pickupInsideCard?: b
   // Klaviyo's "Pick up where you left off" shows recently edited items; a draft flow there looks like a flow row.
   const pickup = `<div id="pickup"><span>Pick up where you left off</span><div role="row" data-pickup="0"><div role="cell"><a>Welcome Series Draft</a></div><div role="cell"><div role="status">Draft</div></div><div role="cell">Edited 2 days ago</div></div><div role="row" data-pickup="1"><div role="cell"><a>VIP Winback</a></div><div role="cell"><div role="status">Draft</div></div><div role="cell">Edited 5 days ago</div></div></div>`;
   document.body.innerHTML = `<div id="app-scroller" style="overflow-x: auto; overflow-y: auto"><main>
-    <header><span>Conversion metric</span><button aria-label="Time period">Time period</button><p>${range} compared to previous period</p></header>
+    <header><span>Conversion metric</span><button aria-haspopup="listbox">Placed Order</button><button aria-label="Time period">Time period</button><p>${range} compared to previous period</p></header>
     ${options.pickupBesideCard ? pickup : ""}
     <div id="cf-card"><div><div><span><span><span><h3 id="cf-heading">Top performing flows</h3></span><span>${range}</span></span></span></div><div><button><span>View all flows</span></button></div></div>
       ${options.pickupInsideCard ? pickup : ""}
@@ -80,6 +80,8 @@ function rowBox(index: number) { return box(card().left + 24, tableTop() + layou
 function geometryOf(element: HTMLElement, rowCount: number): DOMRect {
   const { left, top } = card();
   if (element.id === "app-scroller") return box(0, 0, layout.innerWidth - layout.scrollbar, layout.innerHeight);
+  // Home's page header (Conversion metric and Time period controls) is painted above the cards.
+  if (element.closest("header")) return box(16, 16, 160, 32);
   if (element.tagName === "MAIN") return box(0, 0, layout.innerWidth - layout.scrollbar, 3_000);
   if (element.id === "cf-card") return box(left, top, layout.tableWidth + 48, 110 + layout.headerHeight + rowCount * layout.rowHeight);
   if (element.id === "cf-heading") return box(left + 24, top + 20, 300, 30);

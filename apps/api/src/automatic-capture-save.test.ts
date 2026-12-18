@@ -3,11 +3,14 @@ import type { FastifyInstance } from "fastify";
 import { crc32, deflateSync } from "node:zlib";
 import { createHash } from "node:crypto";
 import { InMemoryClientReportTargetsRepository, InMemoryReportDraftRepository } from "@tention/report-domain";
-import { createScreenshotSourceProof, type ReportDraft, type ScreenshotType } from "@tention/report-schema";
+import { createScreenshotSourceProof as baseProof, isHomeCaptureType, type ReportDraft, type ScreenshotType } from "@tention/report-schema";
 import { buildApp } from "./app.js";
 import { InMemoryScreenshotStorage } from "./storage/screenshot-storage.js";
 import { InMemoryPdfArtifactStorage } from "./storage/pdf-artifact-storage.js";
 import { SUMMARY_EVIDENCE } from "./test-support/business-performance.js";
+
+// A verified Klaviyo Home capture records the Conversion metric Home showed; these fixtures' clients use Placed Order.
+const createScreenshotSourceProof = (...args: Parameters<typeof baseProof>) => { const proof = baseProof(...args); return isHomeCaptureType(args[0]) ? { ...proof, conversionMetric: { label: "Placed Order" } } : proof; };
 
 /**
  * Automatic capture persists each passed section on the canonical report at once, as machine-validated evidence (never a
@@ -136,3 +139,54 @@ describe("PUT /report-drafts/:id/screenshots/:type/automatic-image", () => {
     expect((await stored(report.id)).screenshots[0]).toMatchObject({ approved: true, captureOrigin: "live_acceptance_import", sha256: saved.sha256 });
   });
 });
+
+/**
+ * One report, one conversion metric across every Klaviyo Home capture. Live, Adept Engraving (Client Setup: Placed
+ * Order): the weekly overviews passed while Home showed Checkout Success. The API never stores such a capture and never
+ * generates a report holding one; non-Home sections are unaffected.
+ */
+describe("Klaviyo Home captures must carry the report's conversion metric", () => {
+  const under = (type: ScreenshotType, period: ReportDraft["period"], metric: string | null) => {
+    const { conversionMetric: _verified, ...bare } = proofFor(type, period) as ReturnType<typeof proofFor> & { conversionMetric?: unknown };
+    return metric ? { ...bare, conversionMetric: { label: metric } } : bare;
+  };
+
+  it.each(["overview", "top_flows"] as const)("refuses to store %s taken under Checkout Success on a Placed Order report", async (type) => {
+    const report = await freshReport();
+    const response = await save(report, type, { proof: under(type, report.period, "Checkout Success") });
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toMatchObject({ error: "HOME_CAPTURE_CONVERSION_METRIC_MISMATCH", message: expect.stringMatching(/Checkout Success.*Placed Order/) });
+    expect((await stored(report.id)).screenshots).toEqual([]);
+  });
+
+  it("refuses to store a Home capture whose metric was never verified", async () => {
+    const report = await freshReport();
+    const response = await save(report, "overview", { proof: under("overview", report.period, null) });
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error).toBe("HOME_CAPTURE_CONVERSION_METRIC_MISMATCH");
+    expect((await stored(report.id)).screenshots).toEqual([]);
+  });
+
+  it("stores Home captures under the report's metric; non-Home sections never carry one", async () => {
+    let report = await freshReport();
+    report = (await save(report, "overview")).json().report;
+    report = (await save(report, "month_comparison")).json().report;
+    const shots = (await stored(report.id)).screenshots;
+    expect(shots.find((shot) => shot.type === "overview")!.sourceProof).toMatchObject({ conversionMetric: { label: "Placed Order" } });
+    expect(shots.find((shot) => shot.type === "month_comparison")!.sourceProof).not.toHaveProperty("conversionMetric");
+  });
+
+  it("MIXED: a report holding a Checkout Success Home capture beside Placed Order ones is never generated", async () => {
+    let report = await freshReport();
+    for (const type of TYPES) report = (await save(report, type)).json().report;
+    // An older Top Flows capture taken under Checkout Success, already on the report (e.g. saved before this gate).
+    const current = await stored(report.id);
+    const mixed = await repository.save({ ...current, version: current.version + 1, screenshots: current.screenshots.map((shot) => shot.type === "top_flows" ? { ...shot, sourceProof: under("top_flows", current.period, "Checkout Success") } : shot) }, current.version);
+    const response = await autoGenerate(mixed);
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toMatchObject({ error: "HOME_CAPTURE_CONVERSION_METRIC_MISMATCH", metrics: ["Placed Order", "Checkout Success"], issues: [{ type: "top_flows" }] });
+    expect(drive.deliver).not.toHaveBeenCalled(); expect(docs.syncGoogleDoc).not.toHaveBeenCalled();
+    expect((await stored(report.id)).status).not.toBe("generated");
+  });
+});
+

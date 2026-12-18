@@ -4,11 +4,14 @@ import {
   InMemoryClientDeletionRepository, InMemoryClientReportTargetsRepository, InMemoryReportDraftRepository, ReportPersistenceError, upsertScreenshotMetadata,
   type ClientDeletionRepository,
 } from "@tention/report-domain";
-import { createScreenshotSourceProof, type ReportDraft, type ScreenshotRecord } from "@tention/report-schema";
+import { createScreenshotSourceProof as baseProof, isHomeCaptureType, type ReportDraft, type ScreenshotRecord } from "@tention/report-schema";
 import { buildApp } from "./app.js";
 import { InMemoryScreenshotStorage } from "./storage/screenshot-storage.js";
 import { InMemoryPdfArtifactStorage } from "./storage/pdf-artifact-storage.js";
 import { SUMMARY_EVIDENCE } from "./test-support/business-performance.js";
+
+// A verified Klaviyo Home capture records the Conversion metric Home showed; these fixtures' clients use Placed Order.
+const createScreenshotSourceProof = (...args: Parameters<typeof baseProof>) => { const proof = baseProof(...args); return isHomeCaptureType(args[0]) ? { ...proof, conversionMetric: { label: "Placed Order" } } : proof; };
 
 /** Delete Client: the client and every record that belongs only to it, atomically, by stable client ID. Drive files stay. */
 const NOW = new Date("2026-11-06T12:00:00Z");

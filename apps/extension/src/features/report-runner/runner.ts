@@ -17,8 +17,8 @@ export interface ReportRunnerState {
 }
 
 /** The runner deliberately considers only required, screenshot-backed sections. */
-export function getReportRunnerState(report: ReportDraft): ReportRunnerState {
-  const required = buildReportChecklist(report)
+export function getReportRunnerState(report: ReportDraft, clientSetupLabel?: string | null): ReportRunnerState {
+  const required = buildReportChecklist(report, clientSetupLabel)
     .filter(({ requirement, screenshotType }) => requirement === "required" && screenshotType !== null)
     .sort((left, right) => runnerIndex(left.section) - runnerIndex(right.section));
   const completed = required.filter(({ state }) => state === "approved").length;
@@ -32,17 +32,20 @@ export function getReportRunnerState(report: ReportDraft): ReportRunnerState {
 
 /** Fresh automatic runs intentionally recapture every supported automatic slot,
  * independently of approval state and of unrelated required manual targets. */
-export function getAutomaticCapturePlan(report: ReportDraft): ChecklistItem[] {
+export function getAutomaticCapturePlan(report: ReportDraft, clientSetupLabel?: string | null): ChecklistItem[] {
   // The same per-report contract the API's automatic-run routes accept (no separate extension list to drift).
   const supported = automaticRunSectionsFor(report);
-  return buildReportChecklist(report)
+  return buildReportChecklist(report, clientSetupLabel)
     .filter(({ screenshotType }) => screenshotType !== null && supported.includes(screenshotType))
     .sort((left, right) => runnerIndex(left.section) - runnerIndex(right.section));
 }
 
-/** A resume captures only the automatic sections that are missing or stale; saved sections are kept (never recaptured). */
-export function getAutomaticResumeQueue(report: ReportDraft): ChecklistItem[] {
-  return getAutomaticCapturePlan(report).filter(({ state }) => state === "missing" || state === "stale");
+/**
+ * A resume captures only the automatic sections that are missing or stale; saved sections are kept (never recaptured).
+ * A Klaviyo Home capture taken under another or an unverified conversion metric is stale, so a resume recaptures it.
+ */
+export function getAutomaticResumeQueue(report: ReportDraft, clientSetupLabel?: string | null): ChecklistItem[] {
+  return getAutomaticCapturePlan(report, clientSetupLabel).filter(({ state }) => state === "missing" || state === "stale");
 }
 
 function runnerIndex(section: ChecklistItem["section"]): number {

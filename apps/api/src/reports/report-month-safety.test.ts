@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { createReportDraft } from "@tention/report-domain";
-import { createScreenshotSourceProof, type ReportDraft } from "@tention/report-schema";
+import { createScreenshotSourceProof as baseProof, isHomeCaptureType, type ReportDraft } from "@tention/report-schema";
 import { assertReportMonthConsistent, finalPdfFilename, ReportMonthMismatchError } from "./report-month-safety.js";
+
+// A verified Klaviyo Home capture records the Conversion metric Home showed; these fixtures' clients use Placed Order.
+const createScreenshotSourceProof = (...args: Parameters<typeof baseProof>) => { const proof = baseProof(...args); return isHomeCaptureType(args[0]) ? { ...proof, conversionMetric: { label: "Placed Order" } } : proof; };
 
 function october(): ReportDraft {
   const draft = createReportDraft({ client: { id: "club-furniture", name: "Club Furniture", timezone: "America/New_York", currency: null }, reportMonth: { year: 2026, month: 10 }, sections: { executive_summary: "required" } }, { now: new Date("2026-11-02T12:00:00Z"), id: "d0000000-0000-4000-8000-000000000001" });

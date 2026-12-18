@@ -54,9 +54,11 @@ const BY_CODE: Record<string, FailureCategory> = {
   // "…_ROW_IN_VIEW" is about rows inside the crop, not a Klaviyo view selector; the word fallback below read it as
   // VIEW_NOT_SELECTED (Windows run 7417360d).
   TOP_FLOWS_NON_QUALIFYING_ROW_IN_VIEW: "CARD_NOT_READY", TOP_FLOW_ROWS_NOT_FOUND: "CARD_NOT_READY",
-  // The page shows another conversion metric than the client's verified one (or none is configured): retrying the same
-  // page cannot change that, and capturing it would put the wrong metric in the report.
-  TOP_FLOWS_CONVERSION_METRIC_MISMATCH: "CONFIGURATION", TOP_FLOWS_CONVERSION_METRIC_NOT_CONFIGURED: "CONFIGURATION",
+  // Home's Conversion metric is normalized to Client Setup on every attempt, so a control or table that did not follow
+  // (late render, re-render) is retried. Only a metric Klaviyo does not list, cannot be told apart, or is not configured
+  // is permanent: retrying cannot change it, and the wrong metric is never captured.
+  TOP_FLOWS_CONVERSION_METRIC_MISMATCH: "CARD_NOT_READY", HOME_CONVERSION_METRIC_NOT_APPLIED: "CARD_NOT_READY", HOME_CONVERSION_METRIC_CONTROL_NOT_FOUND: "PAGE_NOT_READY",
+  HOME_CONVERSION_METRIC_NOT_AVAILABLE: "CONFIGURATION", HOME_CONVERSION_METRIC_AMBIGUOUS: "CONFIGURATION", HOME_CONVERSION_METRIC_NOT_CONFIGURED: "CONFIGURATION",
 };
 
 export function classifyFailure(code: string, message = ""): { category: FailureCategory; permanent: boolean; knownFailure: string | null } {
@@ -158,11 +160,27 @@ export const KNOWN_FAILURES: readonly KnownFailure[] = [
     matches: (code) => code === "SUBSCRIBER_GROWTH_TARGET_OCCLUDED",
   },
   {
-    id: "TOP_FLOWS_FIXED_CONVERSION_METRIC_HEADER", discovered: "2026-12-18 (Adept Engraving LLC, weekly Dec 11–17, 2026: Top Flows failed 5/5 with TOP_FLOW_ROWS_NOT_FOUND, selection.decision no_header, card found)", category: "CONFIGURATION",
+    id: "TOP_FLOWS_FIXED_CONVERSION_METRIC_HEADER", discovered: "2026-12-18 (Adept Engraving LLC, weekly Dec 11–17, 2026: Top Flows failed 5/5 with TOP_FLOW_ROWS_NOT_FOUND, selection.decision no_header, card found)", category: "CARD_NOT_READY",
     subsystem: "Home dashboard adapter (Top performing flows header recognition)",
     rootCause: "The flow-table header had to contain the literal labels Flow, Status, Type, Deliveries, Placed Order and Percent change. Klaviyo heads the conversion column with the account's selected conversion metric; an account on Checkout Success never matched, so no header was found although the card and rows were present.",
-    recovery: "The header is resolved by Klaviyo's structural column labels; the conversion column must equal the client's verified conversion metric (Client Setup, carried on the capture request). Columns are mapped by header text, never position. A different metric fails at once with TOP_FLOWS_CONVERSION_METRIC_MISMATCH (expectedMetric, observedMetricHeaders); a missing metric fails with TOP_FLOWS_CONVERSION_METRIC_NOT_CONFIGURED.",
+    recovery: "The header is resolved by Klaviyo's structural column labels; the conversion column must equal the client's verified conversion metric (Client Setup, carried on the capture request). Columns are mapped by header text, never position. A different metric fails at once with TOP_FLOWS_CONVERSION_METRIC_MISMATCH (expectedMetric, observedMetricHeaders); a missing metric fails with HOME_CONVERSION_METRIC_NOT_CONFIGURED.",
     regressionTest: "live fixture (Adept Engraving, weekly Dec 11–17): Checkout Success headers resolve semantically and the top 5 flows are captured",
-    matches: (code) => code === "TOP_FLOWS_CONVERSION_METRIC_MISMATCH",
+    matches: () => false, // superseded: its live recurrence is TOP_FLOWS_HOME_METRIC_NOT_NORMALIZED
+  },
+  {
+    id: "TOP_FLOWS_HOME_METRIC_NOT_NORMALIZED", discovered: "2026-12-18 (Adept Engraving LLC, weekly Dec 11–17, 2026: Client Setup Placed Order / Xiv7fE, Klaviyo Home's Conversion metric left on Checkout Success; TOP_FLOWS_CONVERSION_METRIC_MISMATCH, stopped after one attempt as CONFIGURATION)", category: "CARD_NOT_READY",
+    subsystem: "Home dashboard adapter (Conversion metric control normalization + Top Flows header verification)",
+    rootCause: "Klaviyo Home's Conversion metric selector is page state that can be left on any metric. The adapter only detected that the flow table's conversion column differed from Client Setup and stopped permanently; it never set the selector to the client's metric.",
+    recovery: "Before measuring, the adapter reads the Conversion metric control and, if it differs from Client Setup, opens it, selects the exact configured option (searching when the list is filtered), re-queries the control until it shows the metric, re-confirms the report period, then waits until the Top performing flows conversion column shows it too. A table that never follows is TOP_FLOWS_CONVERSION_METRIC_MISMATCH (retried); a metric Klaviyo does not list is HOME_CONVERSION_METRIC_NOT_AVAILABLE (permanent).",
+    regressionTest: "Home = Checkout Success: the configured Placed Order is selected automatically, verified on the control and the table, then captured",
+    matches: (code) => code === "TOP_FLOWS_CONVERSION_METRIC_MISMATCH" || code === "HOME_CONVERSION_METRIC_NOT_APPLIED",
+  },
+  {
+    id: "HOME_OVERVIEW_METRIC_NOT_NORMALIZED", discovered: "2026-12-18 (Adept Engraving LLC, weekly Dec 11–17, 2026: Current Week and Previous Week overviews passed while Klaviyo Home's Conversion metric showed Checkout Success; Client Setup is Placed Order)", category: "CONFIGURATION",
+    subsystem: "Home dashboard adapter (shared Conversion metric normalization) + report contract (one metric per report)",
+    rootCause: "Only Top Flows normalized Home's Conversion metric. The Business performance summary (Executive Summary, weekly Current and Previous Week) follows the same page-level selector, so its values were captured under whatever metric Home was left on, and nothing recorded which metric that was.",
+    recovery: "Every Home target carries Client Setup's metric and runs the one shared normalization (control switched to the exact option, the target card must re-render and settle, the period is re-verified). The verified metric is recorded on the Home proof; a Home capture without it, or under another metric, is stale and recaptured on Resume, refused by the API (HOME_CAPTURE_CONVERSION_METRIC_MISMATCH) and blocks final generation; one report never mixes metrics.",
+    regressionTest: "Home on Checkout Success is switched to Placed Order, re-rendered, period re-verified, then captured",
+    matches: (code) => code === "HOME_CAPTURE_CONVERSION_METRIC_MISMATCH",
   },
 ];

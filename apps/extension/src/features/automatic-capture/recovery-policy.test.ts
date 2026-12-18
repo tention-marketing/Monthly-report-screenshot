@@ -22,8 +22,13 @@ describe("shared recovery policy", () => {
     expect(classifyFailure("TOP_FLOWS_NON_QUALIFYING_ROW_IN_VIEW")).toEqual({ category: "CARD_NOT_READY", permanent: false, knownFailure: "TOP_FLOWS_WINDOWS_LAYOUT" });
     expect(classifyFailure("TOP_FLOW_ROWS_NOT_FOUND").category).toBe("CARD_NOT_READY");
     // The wrong (or no) conversion metric cannot be fixed by retrying the same page: fail once, never capture it.
-    expect(classifyFailure("TOP_FLOWS_CONVERSION_METRIC_MISMATCH")).toMatchObject({ category: "CONFIGURATION", permanent: true });
-    expect(classifyFailure("TOP_FLOWS_CONVERSION_METRIC_NOT_CONFIGURED")).toMatchObject({ category: "CONFIGURATION", permanent: true });
+    // Home's metric is normalized on every attempt: a control/table that did not follow is retried, never permanent.
+    expect(classifyFailure("TOP_FLOWS_CONVERSION_METRIC_MISMATCH")).toMatchObject({ category: "CARD_NOT_READY", permanent: false });
+    expect(classifyFailure("HOME_CONVERSION_METRIC_NOT_APPLIED")).toMatchObject({ category: "CARD_NOT_READY", permanent: false });
+    expect(classifyFailure("HOME_CONVERSION_METRIC_CONTROL_NOT_FOUND")).toMatchObject({ category: "PAGE_NOT_READY", permanent: false });
+    expect(classifyFailure("HOME_CONVERSION_METRIC_NOT_AVAILABLE")).toMatchObject({ category: "CONFIGURATION", permanent: true });
+    expect(classifyFailure("HOME_CONVERSION_METRIC_AMBIGUOUS")).toMatchObject({ category: "CONFIGURATION", permanent: true });
+    expect(classifyFailure("HOME_CONVERSION_METRIC_NOT_CONFIGURED")).toMatchObject({ category: "CONFIGURATION", permanent: true });
     // Viewport geometry stays a retryable layout problem, never a view-selection one.
     expect(classifyFailure("KLAVIYO_VIEWPORT_TOO_NARROW").category).toBe("LAYOUT_UNSTABLE");
   });

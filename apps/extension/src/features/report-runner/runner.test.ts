@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { automaticRunSectionsFor, createScreenshotSourceProof, MONTHLY_AUTOMATIC_RUN_SECTIONS, WEEKLY_SECTION_CONFIGURATION, type ReportDraft, type ScreenshotType } from "@tention/report-schema";
+import { automaticRunSectionsFor, createScreenshotSourceProof as baseProof, isHomeCaptureType, MONTHLY_AUTOMATIC_RUN_SECTIONS, WEEKLY_SECTION_CONFIGURATION, type ReportDraft, type ScreenshotType } from "@tention/report-schema";
 import { getAutomaticCapturePlan, getAutomaticResumeQueue, getReportRunnerState } from "./runner.js";
 
+// Home captures carry the Conversion metric Klaviyo Home was verified on; the fixtures' reports use Placed Order.
+const createScreenshotSourceProof = (...args: Parameters<typeof baseProof>) => { const proof = baseProof(...args); return isHomeCaptureType(args[0]) ? { ...proof, conversionMetric: { label: "Placed Order" } } : proof; };
 const draft = (screenshots: ReportDraft["screenshots"] = []): ReportDraft => ({
   id: "11111111-1111-4111-8111-111111111111",
-  client: { id: "smoke", name: "Smoke Client", timezone: "Asia/Kolkata", currency: null },
+  client: { id: "smoke", name: "Smoke Client", timezone: "Asia/Kolkata", currency: null, conversionMetric: { label: "Placed Order", providerMetricId: "Xm1Smk" } },
   reportMonth: { year: 2026, month: 8 },
   period: { startDate: "2026-08-01", endDate: "2026-08-31", previousStartDate: "2026-07-01", previousEndDate: "2026-07-31" },
   status: "draft", version: 1,
@@ -116,5 +118,32 @@ describe("weekly-v2 automatic plan and resume", () => {
     expect(plan).toEqual(["overview", "top_flows", "top_campaigns"]);
     expect(plan.every((type) => (MONTHLY_AUTOMATIC_RUN_SECTIONS as readonly string[]).includes(type!))).toBe(true);
     expect(plan).not.toContain("previous_period_overview");
+  });
+
+  describe("one conversion metric per report: Klaviyo Home captures under another or an unverified metric are recaptured", () => {
+    const under = (type: ScreenshotType, label: string | null): ReportDraft["screenshots"][number] => {
+      const shot = saved(type); const proof = baseProof(type, period);
+      return { ...shot, id: type === "overview" ? "55555555-5555-4555-8555-555555555555" : type === "previous_period_overview" ? "66666666-6666-4666-8666-666666666666" : "77777777-7777-4777-8777-777777777777", sha256: (type === "overview" ? "c" : type === "previous_period_overview" ? "d" : "e").repeat(64), sourceProof: label ? { ...proof, conversionMetric: { label } } : proof };
+    };
+    it("Adept weekly: Current + Previous Week taken under Checkout Success are recaptured, then Top Flows and Top Campaigns", () => {
+      const report = weekly([under("overview", "Checkout Success"), under("previous_period_overview", "Checkout Success")]);
+      expect(getAutomaticResumeQueue(report).map(({ screenshotType, state }) => [screenshotType, state])).toEqual([
+        ["overview", "stale"], ["previous_period_overview", "stale"], ["top_flows", "missing"], ["top_campaigns", "missing"],
+      ]);
+    });
+    it("Home captures saved before the metric was verified (no metric recorded) are recaptured too", () => {
+      const report = weekly([under("overview", null), under("previous_period_overview", null), under("top_flows", null)]);
+      expect(getAutomaticResumeQueue(report).map(({ screenshotType }) => screenshotType)).toEqual(["overview", "previous_period_overview", "top_flows", "top_campaigns"]);
+    });
+    it("Home captures under the report's metric are kept (case and spacing never matter); non-Home sections are unaffected", () => {
+      const report = weekly([under("overview", "placed  order"), under("previous_period_overview", "Placed Order"), under("top_flows", "PLACED ORDER")]);
+      expect(getAutomaticResumeQueue(report).map(({ screenshotType }) => screenshotType)).toEqual(["top_campaigns"]);
+    });
+    it("a report created before metric snapshots uses Client Setup's metric, never a default", () => {
+      const legacy = { ...weekly([under("overview", "Placed Order"), under("previous_period_overview", "Placed Order")]), client: { ...weekly().client, conversionMetric: null } };
+      expect(getAutomaticResumeQueue(legacy, "Placed Order").map(({ screenshotType }) => screenshotType)).toEqual(["top_flows", "top_campaigns"]);
+      expect(getAutomaticResumeQueue(legacy, "Checkout Success").map(({ screenshotType }) => screenshotType)).toEqual(["overview", "previous_period_overview", "top_flows", "top_campaigns"]);
+      expect(getAutomaticResumeQueue(legacy).map(({ screenshotType }) => screenshotType)).toEqual(["overview", "previous_period_overview", "top_flows", "top_campaigns"]);
+    });
   });
 });

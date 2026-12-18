@@ -1,5 +1,5 @@
 import {
-  isLegacyWeeklyReport, matchesReportCaptureSpec, REPORT_CAPTURE_SPEC_V1, reportCaptureTypes, reportSectionKeySchema, screenshotSectionMapping,
+  captureMatchesReport, isLegacyWeeklyReport, REPORT_CAPTURE_SPEC_V1, reportCaptureTypes, reportSectionKeySchema, screenshotSectionMapping,
   type ReportDraft, type ReportSectionKey, type ScreenshotType, type SectionRequirement,
 } from "@tention/report-schema";
 
@@ -25,14 +25,18 @@ const screenshotBySection = Object.fromEntries(
   Object.entries(screenshotSectionMapping).map(([type, section]) => [section, type]),
 ) as Partial<Record<ReportSectionKey, ScreenshotType>>;
 
-export function buildReportChecklist(report: ReportDraft): ChecklistItem[] {
+/**
+ * `clientSetupLabel`: the client's Client Setup conversion metric, used only for reports created before the metric was
+ * snapshotted. A Klaviyo Home capture taken under another (or an unverified) metric is "stale" and is recaptured.
+ */
+export function buildReportChecklist(report: ReportDraft, clientSetupLabel?: string | null): ChecklistItem[] {
   // Weekly-v2: exactly the weekly capture contract, in capture order (the plan is edited separately, never a capture).
   if (report.reportType === "weekly" && !isLegacyWeeklyReport(report)) {
     const labels = { ...baseLabels, ...weeklyLabels };
     return reportCaptureTypes(report).map((screenshotType) => {
       const section = screenshotSectionMapping[screenshotType];
       const screenshot = report.screenshots.find(({ type }) => type === screenshotType);
-      const state = !screenshot ? "missing" : !matchesReportCaptureSpec(screenshotType, screenshot.sourceProof) ? "stale" : screenshot.approved ? "approved" : "unapproved";
+      const state = !screenshot ? "missing" : !captureMatchesReport(report, screenshotType, screenshot.sourceProof, clientSetupLabel) ? "stale" : screenshot.approved ? "approved" : "unapproved";
       return { section, label: labels[section], requirement: "required", screenshotType, state };
     });
   }
@@ -46,7 +50,7 @@ export function buildReportChecklist(report: ReportDraft): ChecklistItem[] {
       if (requirement === "disabled") return { section, label: labels[section], requirement, screenshotType, state: "disabled" };
       if (!screenshotType) return { section, label: labels[section], requirement, screenshotType, state: "not_required" };
       const screenshot = report.screenshots.find(({ type }) => type === screenshotType);
-      const state = !screenshot ? "missing" : !matchesReportCaptureSpec(screenshotType, screenshot.sourceProof) ? "stale" : screenshot.approved ? "approved" : "unapproved";
+      const state = !screenshot ? "missing" : !captureMatchesReport(report, screenshotType, screenshot.sourceProof, clientSetupLabel) ? "stale" : screenshot.approved ? "approved" : "unapproved";
       return { section, label: labels[section], requirement, screenshotType, state };
     });
 }

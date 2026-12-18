@@ -5,11 +5,14 @@ import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ReportDraftRepository } from "@tention/report-domain";
 import { createReportDraft, createWeeklyReportDraft, InMemoryReportDraftRepository, upsertScreenshotMetadata } from "@tention/report-domain";
-import { ALL_AUTOMATIC_RUN_SECTIONS, automaticRunSectionsFor, createScreenshotSourceProof, MONTHLY_AUTOMATIC_RUN_SECTIONS, reportCaptureSpecByScreenshotType, screenshotRecordSchema, WEEKLY_CAPTURE_TYPES } from "@tention/report-schema";
+import { ALL_AUTOMATIC_RUN_SECTIONS, automaticRunSectionsFor, createScreenshotSourceProof as baseProof, isHomeCaptureType, MONTHLY_AUTOMATIC_RUN_SECTIONS, reportCaptureSpecByScreenshotType, screenshotRecordSchema, WEEKLY_CAPTURE_TYPES } from "@tention/report-schema";
 import { REFERENCE_PREVIOUS_WEEK_EVIDENCE } from "../test-support/business-performance.js";
 import { buildApp } from "../app.js";
 import { InMemoryPdfArtifactStorage } from "../storage/pdf-artifact-storage.js";
 import { InMemoryScreenshotStorage } from "../storage/screenshot-storage.js";
+
+// A verified Klaviyo Home capture records the Conversion metric Home showed; these fixtures' clients use Placed Order.
+const createScreenshotSourceProof = (...args: Parameters<typeof baseProof>) => { const proof = baseProof(...args); return isHomeCaptureType(args[0]) ? { ...proof, conversionMetric: { label: "Placed Order" } } : proof; };
 
 const apps: ReturnType<typeof buildApp>[] = [];
 const temporaryRoots: string[] = [];

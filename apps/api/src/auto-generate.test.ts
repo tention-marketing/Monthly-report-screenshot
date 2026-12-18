@@ -2,10 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SUMMARY_EVIDENCE } from "./test-support/business-performance.js";
 import type { FastifyInstance } from "fastify";
 import { createReportDraft, InMemoryClientReportTargetsRepository, InMemoryReportDraftRepository, upsertScreenshotMetadata, validateReportDraft } from "@tention/report-domain";
-import { clientReportTargetsInputSchema, createScreenshotSourceProof, type ReportDraft, type ScreenshotRecord } from "@tention/report-schema";
+import { clientReportTargetsInputSchema, createScreenshotSourceProof as baseProof, isHomeCaptureType, type ReportDraft, type ScreenshotRecord } from "@tention/report-schema";
 import { buildApp } from "./app.js";
 import { InMemoryScreenshotStorage } from "./storage/screenshot-storage.js";
 import { InMemoryPdfArtifactStorage } from "./storage/pdf-artifact-storage.js";
+
+// A verified Klaviyo Home capture records the Conversion metric Home showed; these fixtures' clients use Placed Order.
+const createScreenshotSourceProof = (...args: Parameters<typeof baseProof>) => { const proof = baseProof(...args); return isHomeCaptureType(args[0]) ? { ...proof, conversionMetric: { label: "Placed Order" } } : proof; };
 
 /** Automatic capture → machine validation → final PDF, with no human approval and no fake approval records. */
 const NOW = new Date("2026-09-09T12:00:00Z");

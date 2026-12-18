@@ -1,12 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { createScreenshotSourceProof, type ReportDraft, type ScreenshotRecord } from "@tention/report-schema";
+import { createScreenshotSourceProof as baseProof, isHomeCaptureType, type ReportDraft, type ScreenshotRecord } from "@tention/report-schema";
+// A verified Klaviyo Home capture records the Conversion metric Home showed; these fixtures' reports use Placed Order.
+const createScreenshotSourceProof = (...args: Parameters<typeof baseProof>) => { const proof = baseProof(...args); return isHomeCaptureType(args[0]) ? { ...proof, conversionMetric: { label: "Placed Order" } } : proof; };
 import {
   createReportDraft, createWeeklyReportDraft, InMemoryReportDraftRepository, reportIdentityKey, ReportDomainError,
   upsertScreenshotMetadata, upsertScreenshotMetadataBatch, validateReportDraft, setWeeklyNextWeekPlan, withCurrentWeeklyTemplate,
 } from "./index.js";
 
 const now = new Date("2026-12-14T15:00:00Z");
-const client = { id: "club-furniture", name: "Club Furniture", timezone: "America/New_York", currency: "USD" };
+const client = { id: "club-furniture", name: "Club Furniture", timezone: "America/New_York", currency: "USD", conversionMetric: { label: "Placed Order", providerMetricId: "PO1234" } };
 const weekId = "33333333-3333-4333-8333-333333333333";
 
 function week(start = "2026-12-07", id = weekId): ReportDraft {
@@ -65,6 +67,39 @@ describe("weekly report drafts", () => {
     const updated = upsertScreenshotMetadata(report, overviewFor(report), "overview", { now });
     expect(updated.validation.errors.filter(({ code }) => code !== "REQUIRED_SCREENSHOT_MISSING")).toEqual([]);
     expect(updated.validation.errors.map(({ screenshotType }) => screenshotType)).not.toContain("overview");
+  });
+
+  describe("one conversion metric per report: Klaviyo Home captures (Current Week, Previous Week, Top Flows)", () => {
+    const under = (report: ReportDraft, type: "overview" | "previous_period_overview" | "top_flows", metric: string | null, index: number): ScreenshotRecord => {
+      const proof = baseProof(type, report.period);
+      return overviewFor(report, { id: `shot-${index}`, type, sha256: String(index).repeat(64), storageKey: `reports/${report.id}/${type}/a.png`, sourceProof: metric ? { ...proof, conversionMetric: { label: metric } } : proof });
+    };
+    const homeErrors = (report: ReportDraft) => report.validation.errors.filter(({ code }) => code === "SCREENSHOT_CONVERSION_METRIC_MISMATCH" || code === "MIXED_CONVERSION_METRIC_CAPTURES").map(({ code, screenshotType }) => `${code}:${screenshotType ?? "report"}`).sort();
+
+    it("MIXED: Current Week under Placed Order and Previous Week under Checkout Success blocks the report", () => {
+      const report = week();
+      const updated = upsertScreenshotMetadataBatch(report, [under(report, "overview", "Placed Order", 1), under(report, "previous_period_overview", "Checkout Success", 2), under(report, "top_flows", "Placed Order", 3)], { now });
+      expect(homeErrors(updated)).toEqual(["MIXED_CONVERSION_METRIC_CAPTURES:report", "SCREENSHOT_CONVERSION_METRIC_MISMATCH:previous_period_overview"]);
+      expect(updated.validation.status).not.toBe("valid");
+    });
+
+    it("all Home captures under the report's other metric: each is rejected even though they agree with one another", () => {
+      const report = week();
+      const updated = upsertScreenshotMetadataBatch(report, [under(report, "overview", "Checkout Success", 1), under(report, "previous_period_overview", "Checkout Success", 2)], { now });
+      expect(homeErrors(updated)).toEqual(["SCREENSHOT_CONVERSION_METRIC_MISMATCH:overview", "SCREENSHOT_CONVERSION_METRIC_MISMATCH:previous_period_overview"]);
+    });
+
+    it("Home captures saved before the metric was verified are not trusted", () => {
+      const report = week();
+      const updated = upsertScreenshotMetadata(report, under(report, "overview", null, 1), "overview", { now });
+      expect(homeErrors(updated)).toEqual(["SCREENSHOT_CONVERSION_METRIC_MISMATCH:overview"]);
+    });
+
+    it("every Home capture under the report's own metric: no metric error", () => {
+      const report = week();
+      const updated = upsertScreenshotMetadataBatch(report, [under(report, "overview", "Placed Order", 1), under(report, "previous_period_overview", "Placed Order", 2), under(report, "top_flows", "Placed Order", 3)], { now });
+      expect(homeErrors(updated)).toEqual([]);
+    });
   });
 
   it("refuses a capture made for another week in the same month, or without its week", () => {

@@ -1,13 +1,16 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { createReportDraft, upsertScreenshotMetadata } from "@tention/report-domain";
-import { createScreenshotSourceProof, screenshotSectionMapping, type ReportDraft, type ScreenshotType, type SectionConfiguration } from "@tention/report-schema";
+import { createScreenshotSourceProof as baseProof, isHomeCaptureType, screenshotSectionMapping, type ReportDraft, type ScreenshotType, type SectionConfiguration } from "@tention/report-schema";
 import { InMemoryScreenshotStorage } from "../storage/screenshot-storage.js";
 import { SUMMARY_EVIDENCE } from "../test-support/business-performance.js";
 import { buildReportDocumentModel, renderReportHtml } from "./report-document.js";
 import { renderReportGoogleDocHtml } from "./report-google-doc.js";
 import { driveFileName, googleDocName } from "../delivery/google-drive-delivery.js";
 import { finalPdfFilename } from "./report-month-safety.js";
+
+// A verified Klaviyo Home capture records the Conversion metric Home showed; these fixtures' clients use Placed Order.
+const createScreenshotSourceProof = (...args: Parameters<typeof baseProof>) => { const proof = baseProof(...args); return isHomeCaptureType(args[0]) ? { ...proof, conversionMetric: { label: "Placed Order" } } : proof; };
 
 /**
  * Weekly reporting must never change a monthly report. These values were recorded from the monthly code before weekly

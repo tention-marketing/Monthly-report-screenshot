@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { createScreenshotSourceProof, type ReportDraft, type ScreenshotRecord, type ScreenshotType, type SectionConfiguration, type SubscriberGrowthEvidence } from "@tention/report-schema";
+import { createScreenshotSourceProof as baseProof, isHomeCaptureType, type ReportDraft, type ScreenshotRecord, type ScreenshotType, type SectionConfiguration, type SubscriberGrowthEvidence } from "@tention/report-schema";
+// A verified Klaviyo Home capture records the Conversion metric Home showed; these fixtures' reports use Placed Order.
+const createScreenshotSourceProof = (...args: Parameters<typeof baseProof>) => { const proof = baseProof(...args); return isHomeCaptureType(args[0]) ? { ...proof, conversionMetric: { label: "Placed Order" } } : proof; };
 import { createReportDraft, emptyClientReportTargets, enableEmailSubscriberGrowth, getReportReadiness, ReportDomainError, retireLegacyListGrowth, validateReportDraft } from "./index.js";
 
 const now = new Date("2026-09-09T12:00:00Z");
@@ -22,7 +24,7 @@ const urls: Partial<Record<ScreenshotType, string>> = {
 };
 
 function draft(sections: SectionConfiguration): ReportDraft {
-  return createReportDraft({ client: { id: "client-1", name: "Orion", timezone: "Asia/Kolkata", currency: null }, reportMonth: { year: 2026, month: 8 }, sections }, { now, id: draftId });
+  return createReportDraft({ client: { id: "client-1", name: "Orion", timezone: "Asia/Kolkata", currency: null, conversionMetric: { label: "Placed Order", providerMetricId: "PO1234" } }, reportMonth: { year: 2026, month: 8 }, sections }, { now, id: draftId });
 }
 function shot(type: ScreenshotType, index: number, overrides: Partial<ScreenshotRecord> = {}): ScreenshotRecord {
   const proof = createScreenshotSourceProof(type, august, undefined,

@@ -5,9 +5,12 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createReportDraft, InMemoryReportDraftRepository } from "@tention/report-domain";
 import { getReportPeriod } from "@tention/report-core";
-import { createScreenshotSourceProof, REPORT_CAPTURE_SPEC_V1, screenshotSectionMapping, type ScreenshotType } from "@tention/report-schema";
+import { createScreenshotSourceProof as baseProof, isHomeCaptureType, REPORT_CAPTURE_SPEC_V1, screenshotSectionMapping, type ScreenshotType } from "@tention/report-schema";
 import { InMemoryScreenshotStorage } from "../storage/screenshot-storage.js";
 import { importCompletedAutomaticCaptureRun, AUTOMATIC_RUN_CAPTURE_TYPES } from "./import-automatic-capture-run.js";
+
+// A verified Klaviyo Home capture records the Conversion metric Home showed; these fixtures' clients use Placed Order.
+const createScreenshotSourceProof = (...args: Parameters<typeof baseProof>) => { const proof = baseProof(...args); return isHomeCaptureType(args[0]) ? { ...proof, conversionMetric: { label: "Placed Order" } } : proof; };
 
 /** A report from before Section 10: exactly the frozen nine-section core (Section 10 is opt-in per report). */
 const CORE_NINE_SPECS = REPORT_CAPTURE_SPEC_V1.filter(({ reportOptIn }) => !reportOptIn);

@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { createScreenshotSourceProof, formatCoverMoney, parseRenderedMoney, reportCover, verifyBusinessPerformance, type BusinessPerformanceEvidence, type ReportDraft } from "./index.js";
+import { createScreenshotSourceProof as baseProof, isHomeCaptureType, formatCoverMoney, parseRenderedMoney, reportCover, verifyBusinessPerformance, type BusinessPerformanceEvidence, type ReportDraft } from "./index.js";
+// A verified Klaviyo Home capture records the Conversion metric Home showed; these fixtures' reports use Placed Order.
+const createScreenshotSourceProof = (...args: Parameters<typeof baseProof>) => { const proof = baseProof(...args); return isHomeCaptureType(args[0]) ? { ...proof, conversionMetric: { label: "Placed Order" } } : proof; };
 
 // Club Furniture, Klaviyo Home → Business performance summary as rendered for Sep 1–30, 2026 (DOM text, run c3d31628).
 const september: BusinessPerformanceEvidence = { totalRevenue: "$584,032.35", totalAttributedRevenue: "$173,849.26", emailAttributedRevenue: "$156,674.44", smsAttributedRevenue: "$17,174.82", campaignRevenue: "$56,527.51", flowRevenue: "$117,321.75", visiblePeriodText: "Sep 1, 2026 - Sep 30, 2026" };
@@ -13,7 +15,7 @@ const getReportPeriodForTest = ({ year, month }: { year: number; month: number }
 function report(month: { year: number; month: number }, currency: string | null, evidence: BusinessPerformanceEvidence | undefined, overrides: { clientId?: string; observed?: { startDate: string; endDate: string } } = {}): Pick<ReportDraft, "client" | "reportMonth" | "period" | "screenshots"> {
   const period = getReportPeriodForTest(month);
   const proof = { ...createScreenshotSourceProof("overview", period, undefined, null, null, evidence ?? null), ...(overrides.observed ? { observedPeriod: overrides.observed } : {}) };
-  return { client: { id: "club-furniture", name: "Club Furniture", timezone: "America/New_York", currency }, reportMonth: month, period, screenshots: [{
+  return { client: { id: "club-furniture", name: "Club Furniture", timezone: "America/New_York", currency, conversionMetric: { label: "Placed Order", providerMetricId: "PO1234" } }, reportMonth: month, period, screenshots: [{
     id: "s1", clientId: overrides.clientId ?? "club-furniture", reportMonth: month, type: "overview", capturedAt: "2026-11-05T00:00:00.000Z", sourceUrl: "https://www.klaviyo.com/dashboard", width: 10, height: 10, approved: false,
     storageKey: "k", mimeType: "image/png", byteSize: 1, sha256: "a".repeat(64), captureOrigin: "live_acceptance_import", approvedAt: null, periodConfirmed: true, sourceProof: proof, automatedValidatedAt: "2026-11-05T00:00:00.000Z" }] };
 }

@@ -343,10 +343,12 @@ function ReportDetail({ api, captureService, navigationService, automaticCapture
   const [captureUploadStatus, setCaptureUploadStatus] = useState<CaptureUploadStatus | null>(null);
   const [klaviyoAccountUrl, setKlaviyoAccountUrl] = useState(() => loadKlaviyoAccountUrl(report.id));
   const captureResumeRestored = useRef(false);
-  const checklist = buildReportChecklist(report);
-  const runner = getReportRunnerState(report);
+  // Reports created before the conversion metric was snapshotted fall back to Client Setup's metric.
+  const clientSetupMetric = targets?.profile?.conversionMetric.label ?? null;
+  const checklist = buildReportChecklist(report, clientSetupMetric);
+  const runner = getReportRunnerState(report, clientSetupMetric);
   const optional = checklist.filter(({ requirement, screenshotType }) => requirement === "optional" && screenshotType !== null);
-  const automaticItems = getAutomaticCapturePlan(report);
+  const automaticItems = getAutomaticCapturePlan(report, clientSetupMetric);
   const automaticTypeSet = new Set(automaticItems.map(({ screenshotType }) => screenshotType));
   const finalOnlyItems = checklist.filter(({ screenshotType, state }) => screenshotType && !automaticTypeSet.has(screenshotType) && state !== "disabled" && state !== "not_required");
   // Monthly: the nine core sections, plus Section 10 when this report includes it. Weekly-v2: its own four captures.
@@ -355,7 +357,7 @@ function ReportDetail({ api, captureService, navigationService, automaticCapture
   const weeklyV2 = isWeeklyReport(report) && !isLegacyWeeklyReport(report);
   const includesSubscriberGrowth = automaticItems.some(({ screenshotType }) => screenshotType === "email_subscriber_growth");
   // Missing or stale automatic sections, e.g. only Section 10 after it is added to a report whose 1–9 are captured.
-  const resumeQueue = getAutomaticResumeQueue(report);
+  const resumeQueue = getAutomaticResumeQueue(report, clientSetupMetric);
   const canResume = resumeQueue.length > 0 && resumeQueue.length < automaticItems.length;
   const hasAllAutomaticCaptures = automaticItems.length === expectedAutomaticCount
     && automaticItems.every((item) => item.screenshotType && report.screenshots.some((screenshot) => screenshot.type === item.screenshotType));
@@ -591,7 +593,7 @@ function ReportDetail({ api, captureService, navigationService, automaticCapture
       pendingStart.current = blocker.resumesOnToolbarClick ? { mode, ...(only ? { only } : {}) } : null;
     };
     // A resume captures only the missing or stale automatic sections; existing captures are kept as they are.
-    const freshQueue = only ? [only] : mode === "resume" ? resumeQueue : getAutomaticCapturePlan(report);
+    const freshQueue = only ? [only] : mode === "resume" ? resumeQueue : getAutomaticCapturePlan(report, clientSetupMetric);
     const first = freshQueue[0];
     if (!first) { setActionError("No supported automatic sections are enabled for this report."); return; }
     // A Subscriber Growth source save already in flight (e.g. the automatic one on opening the report) finishes first.
@@ -790,7 +792,7 @@ function ReportDetail({ api, captureService, navigationService, automaticCapture
     continueLabel={runnerStarted || automaticRunnerStarted ? "Confirm & Continue" : "Approve & Upload"}
     onComplete={(updated) => {
       onReport(updated); setValidation(updated.validation);
-      const next = getReportRunnerState(updated).next;
+      const next = getReportRunnerState(updated, clientSetupMetric).next;
       if (automaticRunnerStarted && automaticRunQueue[automaticRunIndex + 1]) {
         setAutomaticRunIndex((current) => current + 1);
         setCaptureItem(automaticRunQueue[automaticRunIndex + 1]!);

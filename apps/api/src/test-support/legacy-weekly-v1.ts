@@ -1,7 +1,10 @@
 import { createWeeklyReportDraft, upsertScreenshotMetadata, validateReportDraft } from "@tention/report-domain";
-import { createScreenshotSourceProof, type ReportDraft, type ScreenshotType, type SectionConfiguration } from "@tention/report-schema";
+import { createScreenshotSourceProof as baseProof, isHomeCaptureType, type ReportDraft, type ScreenshotType, type SectionConfiguration } from "@tention/report-schema";
 import { InMemoryScreenshotStorage } from "../storage/screenshot-storage.js";
 import { SUMMARY_EVIDENCE } from "./business-performance.js";
+
+// A verified Klaviyo Home capture records the Conversion metric Home showed; these fixtures' clients use Placed Order.
+const createScreenshotSourceProof = (...args: Parameters<typeof baseProof>) => { const proof = baseProof(...args); return isHomeCaptureType(args[0]) ? { ...proof, conversionMetric: { label: "Placed Order" } } : proof; };
 
 /** A weekly report exactly as stored before weekly-v2 (weekly-v1 sections, ten captures, no weekly content). */
 export const NOW = new Date("2026-12-16T15:00:00Z");

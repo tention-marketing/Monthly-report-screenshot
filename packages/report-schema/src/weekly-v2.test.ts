@@ -1,13 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
-  automaticCaptureTypesForSections, createScreenshotSourceProof, formatWeeklyRange, parseDisplayedPercent, REPORT_CAPTURE_SPEC_V1, reportCaptureTypes, shareHundredths,
+  automaticCaptureTypesForSections, createScreenshotSourceProof as baseProof, isHomeCaptureType, formatWeeklyRange, parseDisplayedPercent, REPORT_CAPTURE_SPEC_V1, reportCaptureTypes, shareHundredths,
   weeklySummary, type BusinessPerformanceEvidence, type ReportDraft,
 } from "./index.js";
+// A verified Klaviyo Home capture records the Conversion metric Home showed; these fixtures' reports use Placed Order.
+const createScreenshotSourceProof = (...args: Parameters<typeof baseProof>) => { const proof = baseProof(...args); return isHomeCaptureType(args[0]) ? { ...proof, conversionMetric: { label: "Placed Order" } } : proof; };
 
 const REFERENCE: BusinessPerformanceEvidence = { totalRevenue: "$285,275.76", totalAttributedRevenue: "$58,865.92", emailAttributedRevenue: "$53,574.70", smsAttributedRevenue: "$5,291.22", campaignRevenue: "$25,771.47", flowRevenue: "$33,094.45", visiblePeriodText: "Dec 1, 2026 - Dec 7, 2026", campaignRevenueShare: "43.78%", flowRevenueShare: "56.22%" };
 const period = { startDate: "2026-12-01", endDate: "2026-12-07", previousStartDate: "2026-11-24", previousEndDate: "2026-11-30" };
 function weeklyReport(evidence: BusinessPerformanceEvidence, overrides: Record<string, unknown> = {}) {
-  return { reportType: "weekly", client: { id: "brand", name: "Brand Name", timezone: "America/New_York", currency: "USD" }, reportMonth: { year: 2026, month: 12 }, period,
+  return { reportType: "weekly", client: { id: "brand", name: "Brand Name", timezone: "America/New_York", currency: "USD", conversionMetric: { label: "Placed Order", providerMetricId: "PO1234" } }, reportMonth: { year: 2026, month: 12 }, period,
     screenshots: [{ id: "s1", clientId: "brand", reportMonth: { year: 2026, month: 12 }, reportPeriod: { startDate: period.startDate, endDate: period.endDate }, type: "overview", capturedAt: "2026-12-08T12:00:00Z", sourceUrl: "https://www.klaviyo.com/dashboard", width: 1400, height: 735, approved: true, approvedAt: "2026-12-08T12:00:00Z", periodConfirmed: true, storageKey: "k", mimeType: "image/png", byteSize: 1, sha256: "a".repeat(64), sourceProof: createScreenshotSourceProof("overview", period, undefined, null, null, evidence), ...overrides }],
   } as unknown as ReportDraft;
 }

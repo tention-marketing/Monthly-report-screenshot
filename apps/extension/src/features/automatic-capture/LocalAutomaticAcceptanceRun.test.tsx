@@ -5,10 +5,11 @@ import type { ApiClient } from "@tention/api-client";
 import type { AutoCaptureService, ExecutiveSummaryAutoCaptureRequest } from "./auto-capture-service.js";
 import { getAutomaticCapturePlan } from "../report-runner/runner.js";
 import { LocalAutomaticAcceptanceRun, layoutViewportWidth, captureTarget } from "./LocalAutomaticAcceptanceRun.js";
-import { createScreenshotSourceProof, type ReportDraft, type ScreenshotType } from "@tention/report-schema";
+import { createScreenshotSourceProof as baseProof, isHomeCaptureType, type ReportDraft, type ScreenshotType } from "@tention/report-schema";
+const createScreenshotSourceProof = (...args: Parameters<typeof baseProof>) => { const proof = baseProof(...args); return isHomeCaptureType(args[0]) ? { ...proof, conversionMetric: { label: "Placed Order" } } : proof; };
 
 const report = createReportDraft({
-  client: { id: "autoledtech", name: "AutoLEDTech.com", timezone: "America/New_York", currency: null },
+  client: { id: "autoledtech", name: "AutoLEDTech.com", timezone: "America/New_York", currency: null, conversionMetric: { label: "Placed Order", providerMetricId: "AutoPO" } },
   reportMonth: { year: 2026, month: 8 },
   sections: { executive_summary: "required", top_campaigns: "required", top_flows: "required", month_comparison: "required", campaign_performance: "required", campaign_metrics: "required", flow_performance: "required", flow_metrics: "required", deliverability: "required", signup_form: "optional", welcome_flow: "optional", customer_split: "optional", analysis: "optional", next_month_plan: "optional" },
 }, { now: new Date("2026-10-09T12:00:00.000Z"), id: "f577d631-a1f6-4cc0-9052-68e30460876d" });
@@ -39,7 +40,7 @@ function readyState(request: ExecutiveSummaryAutoCaptureRequest) {
   return {
     request, stage: "review_ready" as const, sourceTabId: 7, detectedPeriod: "Aug 1, 2026 - Aug 31, 2026",
     periodEvidence: { startDate: "2026-08-01", endDate: "2026-08-31", ...(request.screenshotType === "month_comparison" ? { comparisonStartDate: "2026-07-01", comparisonEndDate: "2026-07-31" } : {}) },
-    target: { x: 0, y: 0, width: 720, height: 450, viewportWidth: 1440, viewportHeight: 900, availableRowCount: request.screenshotType === "top_campaigns" ? 3 : request.screenshotType === "top_flows" ? 5 : undefined, visibleControls: [], stageTimingsMs: { navigationMs: 3, pageReadyMs: 4, periodSetMs: 5, cardResolveMs: 6, viewSwitchMs: 7, contentReadyMs: 8 } },
+    target: { ...(request.conversionMetric ? { conversionMetric: request.conversionMetric } : {}), x: 0, y: 0, width: 720, height: 450, viewportWidth: 1440, viewportHeight: 900, availableRowCount: request.screenshotType === "top_campaigns" ? 3 : request.screenshotType === "top_flows" ? 5 : undefined, visibleControls: [], stageTimingsMs: { navigationMs: 3, pageReadyMs: 4, periodSetMs: 5, cardResolveMs: 6, viewSwitchMs: 7, contentReadyMs: 8 } },
     captured: { sourceUrl: request.accountUrl ?? "https://www.klaviyo.com/dashboard", isKlaviyo: true, tabId: 7, dataUrl: "data:image/png;base64,AA==" },
     // The Executive Summary capture carries the report cover values read from the period-verified card.
     ...(request.screenshotType === "overview" ? { businessPerformanceEvidence: COVER_VALUES } : {}),

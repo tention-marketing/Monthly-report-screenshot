@@ -17,7 +17,7 @@ import { PdfArtifactStorageError, type PdfArtifactStorage } from "../storage/pdf
 import { buildReportDocumentModel, pdfPageFor, ReportDocumentError, renderReportHtml, type ReportDocumentModel } from "../reports/report-document.js";
 import { PdfRendererError, type PdfRenderer } from "../reports/pdf-renderer.js";
 import { createHash } from "node:crypto";
-import { createScreenshotSourceProof, matchesReportCaptureSpec, reportCover, type CoverIssue } from "@tention/report-schema";
+import { createScreenshotSourceProof, homeCaptureMetricIssue, homeCaptureMetricIssues, matchesReportCaptureSpec, reportCover, type CoverIssue } from "@tention/report-schema";
 import { loadPendingImport } from "../reports/automatic-capture-review.js";
 import { REPORT_CAPTURE_SPEC_V1, reportPdfArtifactSchema, screenshotSectionMapping, type ReportDraft, type ReportPdfArtifact, type ScreenshotType } from "@tention/report-schema";
 import { deliverArtifactToDrive, syncArtifactGoogleDoc, type PdfDriveDelivery, type ReportGoogleDocSync } from "../delivery/google-drive-delivery.js";
@@ -378,6 +378,9 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
       if (!matchesReportCaptureSpec(routeType, proof) || JSON.stringify(proof.expectedPeriod) !== expectedPeriod || JSON.stringify(proof.observedPeriod) !== expectedPeriod) {
         return reply.code(409).send({ error: "REPORT_PERIOD_NOT_CONFIRMED", message: `The ${routeType} source proof does not show this report's exact period and source.` });
       }
+      // A Klaviyo Home capture is stored only under this report's own conversion metric: a report never mixes two.
+      const metricIssue = homeCaptureMetricIssue(draft, routeType, proof, (await options.clientReportTargetsRepository.get(draft.client.id)).profile?.conversionMetric?.label ?? null);
+      if (metricIssue) return reply.code(409).send({ error: "HOME_CAPTURE_CONVERSION_METRIC_MISMATCH", message: `The ${routeType} capture was not saved. ${metricIssue}` });
       const sourceUrl = normalizeSourceUrl(headers["x-source-url"]);
       if (!sourceUrl || !sourceUrl.startsWith("https://www.klaviyo.com/")) return reply.code(409).send({ error: "SCREENSHOT_SOURCE_URL_INVALID", message: `The ${routeType} capture did not come from a verified Klaviyo page.` });
       if (!Buffer.isBuffer(request.body)) throw new ScreenshotStorageError("INVALID_SCREENSHOT_CONTENT", "Screenshot upload must contain PNG bytes.");
@@ -625,6 +628,7 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
       // currency and the conversion metric's provider ID must be configured, never inferred.
       const dataBlockers = finalGenerationDataBlockers(draft, (await options.clientReportTargetsRepository.get(draft.client.id)).profile);
       if (dataBlockers.length) return reply.code(409).send({ error: "REPORT_DATA_DEFINITION_INCOMPLETE", message: `Final report generation is blocked: ${dataBlockers.map(({ message }) => message).join(" ")}`, blockers: dataBlockers });
+      const mixedMetric = await homeMetricBlocked(reply, draft); if (mixedMetric) return mixedMetric;
       if (!model.cover.ok) return coverBlocked(reply, model.cover.issues);
       if (model.weekly && !model.weekly.summary.ok) return weeklySummaryBlocked(reply, model.weekly.summary.issues);
       // A weekly report records the template it is generated with (weekly-v2), so its artifact is always found again.
@@ -747,6 +751,7 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
       }
       const dataBlockers = finalGenerationDataBlockers(draft, (await options.clientReportTargetsRepository.get(draft.client.id)).profile);
       if (dataBlockers.length) return reply.code(409).send({ error: "REPORT_DATA_DEFINITION_INCOMPLETE", message: `Final report generation is blocked: ${dataBlockers.map(({ message }) => message).join(" ")}`, blockers: dataBlockers });
+      const mixedMetric = await homeMetricBlocked(reply, draft); if (mixedMetric) return mixedMetric;
       const verifiedTypes = await verifyAutomaticCaptureBytes(draft);
       const validated = applyAutomatedValidation(draft, verifiedTypes, { now: options.now() });
       // The cover values must be verified before the report changes state; nothing is saved or rendered otherwise.
@@ -780,6 +785,17 @@ export const reportDraftRoutes: FastifyPluginAsync<RouteOptions> = async (app, o
   }
 
   /** The front cover cannot be trusted: say exactly which value failed, and change nothing. */
+  /**
+   * Final generation fails closed unless every Klaviyo Home capture of this report (Executive Summary / Overviews, Top
+   * Flows) was taken under the report's own conversion metric. Already-generated artifacts are never re-checked or rewritten.
+   */
+  async function homeMetricBlocked(reply: FastifyReply, draft: ReportDraft) {
+    const included = new Set(reportCaptureTypes(draft));
+    const label = (await options.clientReportTargetsRepository.get(draft.client.id)).profile?.conversionMetric?.label ?? null;
+    const { issues, metrics } = homeCaptureMetricIssues({ ...draft, screenshots: draft.screenshots.filter(({ type }) => included.has(type)) }, label);
+    if (!issues.length && metrics.length <= 1) return null;
+    return reply.code(409).send({ error: "HOME_CAPTURE_CONVERSION_METRIC_MISMATCH", message: `Final report generation is blocked: Klaviyo Home captures must all be taken under the report's conversion metric. ${issues.map(({ type, message }) => `${type}: ${message}`).join(" ")}`, issues, metrics });
+  }
   function coverBlocked(reply: FastifyReply, issues: readonly CoverIssue[]) {
     return reply.code(409).send({ error: "REPORT_COVER_METRICS_UNVERIFIED", message: `Final report generation is blocked until the cover values are verified: ${issues.map(({ metric, message }) => metric ? `${metric} — ${message}` : message).join(" ")}`, issues });
   }

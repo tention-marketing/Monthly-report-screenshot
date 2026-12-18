@@ -5,6 +5,7 @@ import { installRangeCalendar, type RangeCalendarOptions } from "./test-support/
 const period = { startDate: "2026-07-01", endDate: "2026-07-31", previousStartDate: "2026-06-01", previousEndDate: "2026-06-30" };
 // These fixtures show the conversion column of a client whose verified conversion metric is "Placed Order".
 const PLACED_ORDER_TOP_FLOWS = dashboardTargetFor("top_flows", { conversionMetric: "Placed Order" });
+const PLACED_ORDER_OVERVIEW = dashboardTargetFor("overview", { conversionMetric: "Placed Order" });
 
 function rect(left = 10, top = 20, width = 900, height = 532): DOMRect {
   return { x: left, y: top, width, height, left, top, right: left + width, bottom: top + height, toJSON: () => ({}) } as DOMRect;
@@ -41,16 +42,16 @@ function divFlowsCard(range: string, count: number): string {
 }
 function dashboard(range = "Jul 1, 2026 – Jul 31, 2026 compared to previous period", flowRowCount = 1): void {
   window.history.replaceState({}, "", "/dashboard");
-  document.body.innerHTML = `<main><header><span>Conversion metric</span><button aria-label="Time period">Time period</button><p>${range}</p></header>${summaryCard(range)}${flowsCard(range, "flows-card", "flows-heading", flowRowCount)}</main>`;
+  document.body.innerHTML = `<main><header><span>Conversion metric</span><button aria-haspopup="listbox">Placed Order</button><button aria-label="Time period">Time period</button><p>${range}</p></header>${summaryCard(range)}${flowsCard(range, "flows-card", "flows-heading", flowRowCount)}</main>`;
   installBounds();
 }
 function siblingRangeDashboard(range: string): void {
   dashboard(range);
-  document.querySelector("header")!.innerHTML = `<span>Conversion metric</span><button aria-label="Time period">Time period</button><p>${range}</p>`;
+  document.querySelector("header")!.innerHTML = `<span>Conversion metric</span><button aria-haspopup="listbox">Placed Order</button><button aria-label="Time period">Time period</button><p>${range}</p>`;
 }
 function dashboardWithDivFlows(range = "Jul 1, 2026 – Jul 31, 2026 compared to previous period", count = 10): void {
   window.history.replaceState({}, "", "/dashboard");
-  document.body.innerHTML = `<main><header><span>Conversion metric</span><button aria-label="Time period">Time period</button><p>${range}</p></header><nav><a href="#sidebar-flows">Flows</a></nav>${summaryCard(range)}${divFlowsCard(range, count)}</main>`;
+  document.body.innerHTML = `<main><header><span>Conversion metric</span><button aria-haspopup="listbox">Placed Order</button><button aria-label="Time period">Time period</button><p>${range}</p></header><nav><a href="#sidebar-flows">Flows</a></nav>${summaryCard(range)}${divFlowsCard(range, count)}</main>`;
   installBounds();
 }
 
@@ -59,7 +60,7 @@ afterEach(() => { vi.restoreAllMocks(); document.body.innerHTML = ""; window.his
 describe("Klaviyo home dashboard semantic capture adapter", () => {
   it("selects the full Business performance summary card rather than its heading strip", async () => {
     dashboard();
-    await expect(prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, period)).resolves.toMatchObject({ ok: true, targetRect: { width: 900, height: 532, stageTimingsMs: { pageReadyMs: expect.any(Number), periodSetMs: expect.any(Number), cardResolveMs: expect.any(Number), contentReadyMs: expect.any(Number), totalMs: expect.any(Number) } }, observedPeriod: { startDate: period.startDate, endDate: period.endDate } });
+    await expect(prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, period)).resolves.toMatchObject({ ok: true, targetRect: { width: 900, height: 532, stageTimingsMs: { pageReadyMs: expect.any(Number), periodSetMs: expect.any(Number), cardResolveMs: expect.any(Number), contentReadyMs: expect.any(Number), totalMs: expect.any(Number) } }, observedPeriod: { startDate: period.startDate, endDate: period.endDate } });
   });
 
   // Regression (runs 67311d57, 08be2f58): a short viewport whose dashboard scrolls inside its own container; the card sits
@@ -78,7 +79,7 @@ describe("Klaviyo home dashboard semantic capture adapter", () => {
       if (this.id === "summary-card") return rect(10, top - scrollTop, 900, 532);
       return original.call(this);
     });
-    const result = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, period);
+    const result = await prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, period);
     expect(result.ok ? "ok" : `${result.code}: ${JSON.stringify((result as { diagnostics?: Record<string, unknown> }).diagnostics?.positioning)}`).toBe("ok");
     if (!result.ok) return;
     expect(scrollTop).toBeGreaterThan(0);
@@ -90,7 +91,7 @@ describe("Klaviyo home dashboard semantic capture adapter", () => {
     window.history.replaceState({}, "", "/not-a-klaviyo-report");
     document.body.innerHTML = `<main><h1>Loading</h1><button aria-label="Time period">Time period</button></main>`;
     const serialized = new Function("target", "expected", `return (${prepareDashboardCaptureDocument.toString()})(target, expected);`) as typeof prepareDashboardCaptureDocument;
-    await expect(serialized(DASHBOARD_TARGETS.overview, period)).resolves.toMatchObject({ ok: false, code: "DASHBOARD_NOT_FOUND", diagnostics: { expectedSourceIdentity: "klaviyo-home|business-performance-summary|default", currentUrl: expect.stringContaining("/not-a-klaviyo-report"), headings: expect.any(Array), visibleControls: expect.any(Array), pageHtml: expect.any(String) } });
+    await expect(serialized(PLACED_ORDER_OVERVIEW, period)).resolves.toMatchObject({ ok: false, code: "DASHBOARD_NOT_FOUND", diagnostics: { expectedSourceIdentity: "klaviyo-home|business-performance-summary|default", currentUrl: expect.stringContaining("/not-a-klaviyo-report"), headings: expect.any(Array), visibleControls: expect.any(Array), pageHtml: expect.any(String) } });
   });
 
   it("waits for the Overview SPA card data after the date controls appear", async () => {
@@ -99,7 +100,7 @@ describe("Klaviyo home dashboard semantic capture adapter", () => {
     window.setTimeout(() => {
       document.querySelector("#summary-card")!.innerHTML = `<h2 id="summary-heading">Business performance summary</h2><p>Jul 1, 2026 – Jul 31, 2026</p><div>Total revenue</div><div>Attributed revenue</div><div>Attributed revenue breakdown</div><div>Per recipient</div><div>Campaigns</div><div>Flows</div><div>Email</div><div>Text message</div>`;
     }, 80);
-    await expect(prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, period)).resolves.toMatchObject({ ok: true, targetRect: { width: 900, height: 532 } });
+    await expect(prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, period)).resolves.toMatchObject({ ok: true, targetRect: { width: 900, height: 532 } });
   });
 
   it("captures through row five, not row six, when ten Top Flows rows are rendered", async () => {
@@ -183,7 +184,7 @@ describe("Klaviyo home dashboard semantic capture adapter", () => {
     try {
       dashboard("Jul 1, 2026 – Jul 31, 2026 compared to previous period");
       document.querySelector("#summary-card p")!.textContent = "Jun 1, 2026 – Jun 30, 2026";
-      const result = prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, period);
+      const result = prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, period);
       // Klaviyo re-renders the card 2 s later; only then may it be measured.
       window.setTimeout(() => { document.querySelector("#summary-card p")!.textContent = "Jul 1, 2026 – Jul 31, 2026"; }, 2_000);
       await vi.advanceTimersByTimeAsync(20_000);
@@ -197,7 +198,7 @@ describe("Klaviyo home dashboard semantic capture adapter", () => {
       dashboard("Jul 1, 2026 – Jul 31, 2026 compared to previous period");
       // No card-level subtitle range at all: only the page-level control region shows the month.
       document.querySelector("#summary-card p")!.remove();
-      const result = prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, period);
+      const result = prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, period);
       await vi.advanceTimersByTimeAsync(20_000);
       await expect(result).resolves.toMatchObject({ ok: false, code: "REPORT_PERIOD_NOT_CONFIRMED" });
     } finally { vi.useRealTimers(); }
@@ -237,7 +238,7 @@ describe("Klaviyo home dashboard semantic capture adapter", () => {
     vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(function (this: HTMLElement) {
       return this.id === "summary-card" || this.id === "summary-heading" ? rect(10, 20, 900, 46) : rect(10, 20, 900, 440);
     });
-    await expect(prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, period)).resolves.toMatchObject({ ok: false, code: "TARGET_BOUNDS_INVALID" });
+    await expect(prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, period)).resolves.toMatchObject({ ok: false, code: "TARGET_BOUNDS_INVALID" });
   });
 
   it("rejects the dashboard root and chooses the smaller valid semantic card", async () => {
@@ -248,20 +249,20 @@ describe("Klaviyo home dashboard semantic capture adapter", () => {
       if (this.id === "summary-card") return rect(10, 20, 900, 532);
       return rect(10, 20, 900, 440);
     });
-    await expect(prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, period)).resolves.toMatchObject({ ok: true, targetRect: { width: 900, height: 532 } });
+    await expect(prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, period)).resolves.toMatchObject({ ok: true, targetRect: { width: 900, height: 532 } });
   });
 
   it("requires the summary's complete semantic evidence, not just its heading", async () => {
     dashboard();
     document.querySelector("#summary-card")!.textContent = "Business performance summary Jul 1, 2026 - Jul 31, 2026 Total revenue";
-    await expect(prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, period)).resolves.toMatchObject({ ok: false, code: "BUSINESS_PERFORMANCE_SUMMARY_NOT_FOUND" });
+    await expect(prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, period)).resolves.toMatchObject({ ok: false, code: "BUSINESS_PERFORMANCE_SUMMARY_NOT_FOUND" });
   });
 
   it("accepts only /dashboard, never the old Business Review or another Klaviyo route", async () => {
     dashboard();
-    await expect(prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, period)).resolves.toMatchObject({ ok: true });
+    await expect(prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, period)).resolves.toMatchObject({ ok: true });
     window.history.replaceState({}, "", "/analytics/dashboards/business-review");
-    await expect(prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, period)).resolves.toMatchObject({ ok: false, code: "DASHBOARD_NOT_FOUND" });
+    await expect(prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, period)).resolves.toMatchObject({ ok: false, code: "DASHBOARD_NOT_FOUND" });
     window.history.replaceState({}, "", "/campaigns");
     await expect(prepareDashboardCaptureDocument(PLACED_ORDER_TOP_FLOWS, period)).resolves.toMatchObject({ ok: false, code: "DASHBOARD_NOT_FOUND" });
   });
@@ -274,7 +275,7 @@ describe("Klaviyo home dashboard semantic capture adapter", () => {
     "<span>Jul 1, 2026 - Jul 31, 2026</span><span> compared to previous period</span>",
   ])("verifies the date range beside Time period: %s", async (range) => {
     siblingRangeDashboard(range);
-    await expect(prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, period)).resolves.toMatchObject({ ok: true });
+    await expect(prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, period)).resolves.toMatchObject({ ok: true });
   });
 
   /**
@@ -315,7 +316,7 @@ describe("Klaviyo home dashboard semantic capture adapter", () => {
 
   it("chooses Custom in Klaviyo's Time period select, types the month in the field's format, and waits for the re-render", async () => {
     const home = liveHomePicker();
-    const outcome = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, period);
+    const outcome = await prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, period);
     expect(outcome.ok ? "ok" : `${outcome.code}: ${JSON.stringify(outcome.diagnostics?.periodSetting)}`).toBe("ok");
     expect(home.committed()).toEqual(["Jul 01, 2026", "Jul 31, 2026"]);
     expect(outcome).toMatchObject({ ok: true, observedPeriod: { startDate: "2026-07-01", endDate: "2026-07-31" } });
@@ -326,7 +327,7 @@ describe("Klaviyo home dashboard semantic capture adapter", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "requestAnimationFrame"] });
     try {
       const home = liveHomePicker(false);
-      const result = prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, period);
+      const result = prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, period);
       await vi.advanceTimersByTimeAsync(40_000);
       await expect(result).resolves.toMatchObject({ ok: false, code: "REPORT_PERIOD_NOT_CONFIRMED", diagnostics: { periodSetting: {
         regionBefore: expect.stringContaining("Jun 2, 2026 - Jul 2, 2026"), dialogFound: true, timePeriodSelect: "Last 30 days", customChosen: true, valuesAfterSet: ["Jul 01, 2026", "Jul 31, 2026"],
@@ -346,7 +347,7 @@ describe("Klaviyo home dashboard semantic capture adapter", () => {
       document.querySelector("[aria-label='Time period']")!.insertAdjacentHTML("afterend", popover);
       document.getElementById("summary-heading")!.insertAdjacentHTML("afterend", popover);
       document.querySelector("#summary-card p")!.textContent = "Jun 2, 2026 - Jul 2, 2026";
-      const result = prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, period, 50, 50);
+      const result = prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, period, 50, 50);
       await vi.advanceTimersByTimeAsync(20_000);
       await expect(result).resolves.toMatchObject({ ok: false, code: "REPORT_PERIOD_NOT_CONFIRMED" });
     } finally { vi.useRealTimers(); }
@@ -357,7 +358,7 @@ describe("Klaviyo home dashboard semantic capture adapter", () => {
     try {
       const home = liveHomePicker();
       document.getElementById("apply")!.remove();
-      const result = prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, period);
+      const result = prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, period);
       await vi.advanceTimersByTimeAsync(40_000);
       await expect(result).resolves.toMatchObject({ ok: false, code: "REPORT_PERIOD_NOT_CONFIRMED", diagnostics: { periodSetting: { applyFound: false, pickerDismissed: true } } });
       expect(home.cancelled()).toBe(true);
@@ -370,7 +371,7 @@ describe("Klaviyo home dashboard semantic capture adapter", () => {
       const dialog = document.createElement("div"); dialog.setAttribute("role", "dialog"); dialog.setAttribute("aria-label", "Time period");
       dialog.innerHTML = `<input aria-label="Start date" value="Jun 1, 2026" /><input aria-label="End date" value="Jun 30, 2026" /><button>Apply</button>`;
       dialog.querySelector("button")!.addEventListener("click", () => {
-        document.querySelector("header")!.innerHTML = `<span>Conversion metric</span><button aria-label="Time period">Time period</button><p>Jul 1, 2026 - Jul 31, 2026 compared to previous period</p>`;
+        document.querySelector("header")!.innerHTML = `<span>Conversion metric</span><button aria-haspopup="listbox">Placed Order</button><button aria-label="Time period">Time period</button><p>Jul 1, 2026 - Jul 31, 2026 compared to previous period</p>`;
         document.querySelector("#flows-card")!.outerHTML = flowsCard("Jul 1, 2026 - Jul 31, 2026", "replacement-flows-card", "replacement-flows-heading", 6);
         dialog.remove();
       });
@@ -382,15 +383,15 @@ describe("Klaviyo home dashboard semantic capture adapter", () => {
   it("fails closed for wrong or partial dates, missing cards, invisible targets, and unstable layout", async () => {
     for (const range of ["Jun 1, 2026 - Jun 30, 2026", "Jul 1, 2026", "No selected period"]) {
       siblingRangeDashboard(range);
-      await expect(prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, period, 1, 50)).resolves.toMatchObject({ ok: false, code: "REPORT_PERIOD_NOT_CONFIRMED" });
+      await expect(prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, period, 1, 50)).resolves.toMatchObject({ ok: false, code: "REPORT_PERIOD_NOT_CONFIRMED" });
       vi.restoreAllMocks();
     }
     dashboard(); document.getElementById("summary-card")!.remove();
-    await expect(prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, period)).resolves.toMatchObject({ ok: false, code: "BUSINESS_PERFORMANCE_SUMMARY_NOT_FOUND" });
+    await expect(prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, period)).resolves.toMatchObject({ ok: false, code: "BUSINESS_PERFORMANCE_SUMMARY_NOT_FOUND" });
     vi.restoreAllMocks(); dashboard(); document.getElementById("flows-card")!.remove();
     await expect(prepareDashboardCaptureDocument(PLACED_ORDER_TOP_FLOWS, period)).resolves.toMatchObject({ ok: false, code: "TOP_PERFORMING_FLOWS_NOT_FOUND" });
     vi.restoreAllMocks(); dashboard(); vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(() => rect(0, -4));
-    await expect(prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, period)).resolves.toMatchObject({ ok: false, code: "TARGET_NOT_VISIBLE" });
+    await expect(prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, period)).resolves.toMatchObject({ ok: false, code: "TARGET_NOT_VISIBLE" });
     vi.restoreAllMocks(); dashboard(); let frames = 0;
     const requestFrame = window.requestAnimationFrame.bind(window);
     vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => { frames += 1; return requestFrame(callback); });
@@ -398,13 +399,13 @@ describe("Klaviyo home dashboard semantic capture adapter", () => {
       // The card itself moves on every rendered frame.
       return this.id === "summary-heading" ? rect(10, 20, 900, 46) : this.id === "summary-card" ? rect(frames % 2 ? 10 : 11, 20, 900, 532) : rect(0, 0, 8, 8);
     });
-    await expect(prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, period)).resolves.toMatchObject({ ok: false, code: "TARGET_LAYOUT_NOT_STABLE" });
+    await expect(prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, period)).resolves.toMatchObject({ ok: false, code: "TARGET_LAYOUT_NOT_STABLE" });
   });
 
   it("returns redacted DOM, visible controls, loading, and date evidence when target proof fails", async () => {
     siblingRangeDashboard("Jun 1, 2026 – Jun 30, 2026");
     document.querySelector("main")!.insertAdjacentHTML("beforeend", "<p>Contact person@example.com</p>");
-    const result = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, period, 1, 50);
+    const result = await prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, period, 1, 50);
     expect(result).toMatchObject({ ok: false, code: "REPORT_PERIOD_NOT_CONFIRMED", diagnostics: { expectedSemanticCard: "Business performance summary", expectedPeriod: { startDate: period.startDate, endDate: period.endDate }, currentUrl: "https://www.klaviyo.com/dashboard" } });
     if (result.ok || !result.diagnostics) throw new Error("Expected redacted dashboard diagnostics.");
     expect(result.diagnostics.pageHtml).toContain("[redacted-email]");
@@ -425,7 +426,7 @@ describe("Top performing flows with display:contents grid rows", () => {
   function gridDashboard(rowCount: number): void {
     window.history.replaceState({}, "", "/dashboard");
     const rows = Array.from({ length: rowCount }, (_, index) => `<div style="display: contents" data-grid-row="${index}"><div data-cell="${index}"><a href="#flow-${index}">Flow ${index + 1}</a><span>Trigger ${index + 1}</span></div><div data-cell="${index}"><span>Live</span></div><div data-cell="${index}"><span>Email</span></div><div data-cell="${index}"><span>${1000 + index}</span></div><div data-cell="${index}"><span>$${(rowCount - index) * 100}.00</span><span>$1.00 / recipient</span></div><div data-cell="${index}"><span>↓ ${index + 1}%</span></div></div>`).join("");
-    document.body.innerHTML = `<main><header><span>Conversion metric</span><button aria-label="Time period">Time period</button><p>Jul 1, 2026 – Jul 31, 2026 compared to previous period</p></header>
+    document.body.innerHTML = `<main><header><span>Conversion metric</span><button aria-haspopup="listbox">Placed Order</button><button aria-label="Time period">Time period</button><p>Jul 1, 2026 – Jul 31, 2026 compared to previous period</p></header>
       <section id="grid-flows-card"><div><h2 id="grid-flows-heading">Top performing flows</h2><p>Jul 1, 2026 - Jul 31, 2026</p><button>View all flows</button></div>
       <div id="grid-table" style="display: grid"><div id="grid-header"><span>Flow</span><span>Status</span><span>Type</span><span>Deliveries</span><span>Placed Order</span><span>Percent change</span></div>${rows}</div></section></main>`;
     // The live viewport the failure was captured in.
@@ -440,6 +441,7 @@ describe("Top performing flows with display:contents grid rows", () => {
       if (this.dataset.gridRow !== undefined) return rect(0, 0, 0, 0);
       const cell = this.closest<HTMLElement>("[data-cell]");
       if (cell) return rect(TABLE.left, 220 + Number(cell.dataset.cell) * 56, TABLE.width, 56);
+      if (this.closest("header")) return rect(16, 16, 160, 32);
       return rect(0, 0, 0, 0);
     });
   }
@@ -474,7 +476,7 @@ describe("Top performing flows inside a single wrapper row", () => {
   function wrappedDashboard(rowCount: number): void {
     window.history.replaceState({}, "", "/dashboard");
     const rows = Array.from({ length: rowCount }, (_, index) => `<div data-wrapped-row="${index}"><a href="#flow-${index}">Flow ${index + 1}</a><span>Live</span><span>Email</span><span>${1000 + index}</span><span>$${(rowCount - index) * 100}.00</span><span>↓ ${index + 1}%</span></div>`).join("");
-    document.body.innerHTML = `<main><header><span>Conversion metric</span><button aria-label="Time period">Time period</button><p>Jul 1, 2026 – Jul 31, 2026 compared to previous period</p></header>
+    document.body.innerHTML = `<main><header><span>Conversion metric</span><button aria-haspopup="listbox">Placed Order</button><button aria-label="Time period">Time period</button><p>Jul 1, 2026 – Jul 31, 2026 compared to previous period</p></header>
       <section id="wrapped-flows-card"><div><h2 id="wrapped-flows-heading">Top performing flows</h2><p>Jul 1, 2026 - Jul 31, 2026</p></div>
       <table><thead><tr><th>Flow</th><th>Status</th><th>Type</th><th>Deliveries</th><th>Placed Order</th><th>Percent change</th></tr></thead><tbody><tr id="wrapper-row"><td>${rows}</td><td>Live</td></tr></tbody></table></section></main>`;
     if (!("scrollIntoView" in HTMLElement.prototype)) Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: () => undefined });
@@ -486,6 +488,7 @@ describe("Top performing flows inside a single wrapper row", () => {
       if (this.id === "wrapper-row" || this.tagName === "TD") return rect(10, 180, 900, rowCount * 56);
       const row = this.closest<HTMLElement>("[data-wrapped-row]");
       if (row) return rect(10, 180 + Number(row.dataset.wrappedRow) * 56, 900, 56);
+      if (this.closest("header")) return rect(16, 16, 160, 32);
       return rect(0, 0, 0, 0);
     });
   }
@@ -583,7 +586,7 @@ describe("report month reconciliation from any leftover Klaviyo Home range", () 
 
   it("April report, Klaviyo left on September by the previous report: replaces September with April itself", async () => {
     const home = homeLeftOn(september);
-    const outcome = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, april);
+    const outcome = await prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, april);
     expect(describeOutcome(outcome)).toBe("ok");
     expect(outcome).toMatchObject({ ok: true, observedPeriod: { startDate: "2026-04-01", endDate: "2026-04-30" } });
     expect(home.committed()).toEqual(["Apr 01, 2026", "Apr 30, 2026"]);
@@ -593,7 +596,7 @@ describe("report month reconciliation from any leftover Klaviyo Home range", () 
 
   it("records the reconciliation: expected period, rendered before/after, values entered, strategy, Apply, source page", async () => {
     homeLeftOn(september, { afterApply: () => rangeText({ startDate: "2026-04-01", endDate: "2026-04-29" }) });
-    const outcome = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, april);
+    const outcome = await prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, april);
     expect(outcome.ok).toBe(false);
     expect(periodSetting(outcome)).toMatchObject({
       expectedPeriod: { startDate: "2026-04-01", endDate: "2026-04-30" }, renderedPeriodBefore: expect.stringContaining("Sep 1, 2026 - Sep 30, 2026"),
@@ -619,21 +622,21 @@ describe("report month reconciliation from any leftover Klaviyo Home range", () 
 
   it("a page already on the report month is used as it is: the picker is never opened", async () => {
     const home = homeLeftOn(april);
-    const outcome = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, april);
+    const outcome = await prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, april);
     expect(outcome).toMatchObject({ ok: true, observedPeriod: { startDate: "2026-04-01", endDate: "2026-04-30" } });
     expect(home.applyClicks()).toBe(0);
   });
 
   it("fields that accept programmatic writes keep working (first strategy)", async () => {
     homeLeftOn(september, { fields: "plain", afterApply: () => null });
-    const outcome = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, april);
+    const outcome = await prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, april);
     // Klaviyo never re-renders here, so it fails after Apply; the entry itself took on the first strategy.
     expect(periodSetting(outcome)).toMatchObject({ entry: expect.objectContaining({ ok: true, strategy: "set-value" }), applyClicked: true });
   }, 60_000);
 
   it("never clicks Apply when Klaviyo's fields refuse the report dates, and produces no capture target", async () => {
     const home = homeLeftOn(september, { fields: "frozen" });
-    const outcome = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, april);
+    const outcome = await prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, april);
     expect(outcome).toMatchObject({ ok: false, code: "REPORT_PERIOD_NOT_CONFIRMED", message: expect.stringContaining("Apply was not clicked") });
     expect(home.applyClicks()).toBe(0);
     expect("targetRect" in outcome).toBe(false);
@@ -642,19 +645,19 @@ describe("report month reconciliation from any leftover Klaviyo Home range", () 
 
   it("fails closed when Apply succeeds but Klaviyo renders another range", async () => {
     homeLeftOn(september, { afterApply: () => rangeText(september) });
-    const outcome = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, april);
+    const outcome = await prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, april);
     expect(outcome).toMatchObject({ ok: false, code: "REPORT_PERIOD_NOT_CONFIRMED" });
     expect("targetRect" in outcome).toBe(false);
   }, 60_000);
 
   it("fails closed when Klaviyo restores its stored range after Apply, and the next fresh attempt reconciles again", async () => {
     homeLeftOn(september, { revertAfterMs: 0 });
-    const first = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, april);
+    const first = await prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, april);
     expect(first.ok).toBe(false);
     expect("targetRect" in first).toBe(false);
     // A retry reloads the page (fresh source) and establishes the period again from the report.
     const home = homeLeftOn(september);
-    const second = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, april);
+    const second = await prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, april);
     expect(describeOutcome(second)).toBe("ok");
     expect(home.committed()).toEqual(["Apr 01, 2026", "Apr 30, 2026"]);
   }, 60_000);
@@ -664,7 +667,7 @@ describe("report month reconciliation from any leftover Klaviyo Home range", () 
     delete holder.__tentionPeriodEntry;
     try {
       const home = homeLeftOn(september);
-      const outcome = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, april);
+      const outcome = await prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, april);
       expect(outcome).toMatchObject({ ok: false, code: "REPORT_PERIOD_NOT_CONFIRMED", message: expect.stringContaining("shared period helper was not loaded") });
       expect(home.applyClicks()).toBe(0);
     } finally { holder.__tentionPeriodEntry = helper; }
@@ -716,7 +719,7 @@ describe("Klaviyo combined date-range control: the calendar sets any report mont
     ["September 2026 → leap-year February 2028", month("2026-09-01", "2026-09-30"), month("2028-02-01", "2028-02-29"), 16, "next"],
   ] as const)("%s through the calendar, stepping exactly as many months as needed", async (_case, left, report, steps, direction) => {
     const home = homeWithRangeControl(left);
-    const outcome = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, report);
+    const outcome = await prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, report);
     expect(run(outcome)).toBe("ok");
     expect(outcome).toMatchObject({ ok: true, observedPeriod: { startDate: report.startDate, endDate: report.endDate } });
     expect(home.calendar.range()).toEqual([report.startDate, report.endDate]);
@@ -728,7 +731,7 @@ describe("Klaviyo combined date-range control: the calendar sets any report mont
 
   it("records the real picker structure and the calendar interaction for diagnosis", async () => {
     homeWithRangeControl(month("2026-09-01", "2026-09-30"), { afterApply: "reset" });
-    const outcome = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, month("2026-04-01", "2026-04-30"));
+    const outcome = await prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, month("2026-04-01", "2026-04-30"));
     expect(outcome.ok).toBe(false);
     const diagnostics = setting(outcome)!;
     expect(diagnostics).toMatchObject({ expectedPeriod: { startDate: "2026-04-01", endDate: "2026-04-30" }, renderedPeriodBefore: expect.stringContaining("Sep 1, 2026 - Sep 30, 2026"), applyClicked: true, renderedPeriodAfter: expect.stringContaining("Sep 1, 2026 - Sep 30, 2026"), sourcePage: "/dashboard" });
@@ -751,7 +754,7 @@ describe("Klaviyo combined date-range control: the calendar sets any report mont
   ])("never clicks an adjacent-month cell: %s", async (_case, options) => {
     // April 2026 starts on a Wednesday and ends on a Thursday: March 29–31 and May 1–2 sit in April's own grid.
     const home = homeWithRangeControl(month("2026-09-01", "2026-09-30"), options);
-    const outcome = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, month("2026-04-01", "2026-04-30"));
+    const outcome = await prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, month("2026-04-01", "2026-04-30"));
     expect(run(outcome)).toBe("ok");
     expect(home.calendar.clicked()).toEqual(["start:2026-04-01", "end:2026-04-30"]);
     expect(home.calendar.clicked().some((entry) => entry.endsWith(":outside"))).toBe(false);
@@ -759,7 +762,7 @@ describe("Klaviyo combined date-range control: the calendar sets any report mont
 
   it("reads a month heading painted in pieces and a one-month calendar", async () => {
     const home = homeWithRangeControl(month("2026-09-01", "2026-09-30"), { splitCaption: true, monthsShown: 1 });
-    const outcome = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, month("2026-04-01", "2026-04-30"));
+    const outcome = await prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, month("2026-04-01", "2026-04-30"));
     expect(run(outcome)).toBe("ok");
     expect(home.calendar.clicked()).toEqual(["start:2026-04-01", "end:2026-04-30"]);
     expect(home.calendar.navigations()).toBe(5);
@@ -767,7 +770,7 @@ describe("Klaviyo combined date-range control: the calendar sets any report mont
 
   it("fails closed when the picker selection succeeds but Apply leaves Klaviyo on the old month; no capture target", async () => {
     const home = homeWithRangeControl(month("2026-09-01", "2026-09-30"), { afterApply: "reset" });
-    const outcome = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, month("2026-04-01", "2026-04-30"));
+    const outcome = await prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, month("2026-04-01", "2026-04-30"));
     expect(outcome).toMatchObject({ ok: false, code: "REPORT_PERIOD_NOT_CONFIRMED" });
     expect("targetRect" in outcome).toBe(false);
     expect(home.calendar.range()).toEqual(["2026-04-01", "2026-04-30"]);
@@ -779,7 +782,7 @@ describe("Klaviyo combined date-range control: the calendar sets any report mont
     const removeNavigation = new MutationObserver(() => document.querySelectorAll(".DayPickerNavigation").forEach((node) => node.remove()));
     removeNavigation.observe(document.body, { childList: true, subtree: true });
     try {
-      const outcome = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, month("2026-04-01", "2026-04-30"));
+      const outcome = await prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, month("2026-04-01", "2026-04-30"));
       expect(outcome).toMatchObject({ ok: false, code: "REPORT_PERIOD_NOT_CONFIRMED", message: expect.stringContaining("Apply was not clicked") });
       expect(home.applyClicks()).toBe(0);
       expect("targetRect" in outcome).toBe(false);
@@ -811,7 +814,7 @@ describe("Business performance summary values for the report cover", () => {
 
   it("reads Total revenue, Email (not total attributed), Campaigns and Flows beside their own labels", async () => {
     liveSummary("Sep 1, 2026 - Sep 30, 2026");
-    const outcome = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, sep);
+    const outcome = await prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, sep);
     expect(outcome).toMatchObject({ ok: true, businessPerformanceIssues: [], businessPerformance: {
       totalRevenue: "$584,032.35", totalAttributedRevenue: "$173,849.26", emailAttributedRevenue: "$156,674.44", smsAttributedRevenue: "$17,174.82",
       campaignRevenue: "$56,527.51", flowRevenue: "$117,321.75", visiblePeriodText: "Sep 1, 2026 - Sep 30, 2026" } });
@@ -821,14 +824,14 @@ describe("Business performance summary values for the report cover", () => {
     liveSummary("Oct 1, 2026 - Oct 31, 2026");
     const label = Array.from(document.querySelectorAll("#summary-card p")).find((node) => node.textContent?.startsWith("Attributed revenue ("))!;
     label.innerHTML = "Attributed revenue <span>(20.83% of total)</span>";
-    const outcome = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, { startDate: "2026-10-01", endDate: "2026-10-31", previousStartDate: "2026-09-01", previousEndDate: "2026-09-30" });
+    const outcome = await prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, { startDate: "2026-10-01", endDate: "2026-10-31", previousStartDate: "2026-09-01", previousEndDate: "2026-09-30" });
     expect(outcome).toMatchObject({ ok: true, businessPerformance: { totalAttributedRevenue: "$173,849.26" },
       businessPerformanceReadout: { totalAttributedRevenue: { labels: expect.arrayContaining(["Attributed revenue (20.83% of total)"]), values: ["$173,849.26"] }, flowRevenue: { labels: ["Flows"], values: ["$117,321.75"] } } });
   });
 
   it("reads Klaviyo's printed Campaigns / Flows share beside each row, never the vs-previous-period deltas", async () => {
     liveSummary("Sep 1, 2026 - Sep 30, 2026");
-    const outcome = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, sep);
+    const outcome = await prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, sep);
     expect(outcome).toMatchObject({ ok: true, businessPerformance: { campaignRevenueShare: "32.52%", flowRevenueShare: "67.48%" } });
   });
 
@@ -837,19 +840,19 @@ describe("Business performance summary values for the report cover", () => {
     const shares = Array.from(document.querySelectorAll("#summary-card p")).filter((node) => /^\d+\.\d+%$/.test(node.textContent ?? ""));
     shares.find((node) => node.textContent === "32.52%")!.remove();
     shares.find((node) => node.textContent === "67.48%")!.insertAdjacentHTML("afterend", "<p>12.00%</p>");
-    const outcome = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, sep);
+    const outcome = await prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, sep);
     expect(outcome).toMatchObject({ ok: true, businessPerformanceIssues: [], businessPerformance: { campaignRevenue: "$56,527.51", campaignRevenueShare: null, flowRevenueShare: null } });
   });
 
   it("names the missing metric instead of inventing a value", async () => {
     liveSummary("Sep 1, 2026 - Sep 30, 2026", { flows: null });
-    const outcome = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, sep);
+    const outcome = await prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, sep);
     expect(outcome).toMatchObject({ ok: true, businessPerformance: null, businessPerformanceIssues: [expect.stringContaining("Revenue from Flows")] });
   });
 
   it("keeps a missing Text message channel as absent, not zero", async () => {
     liveSummary("Sep 1, 2026 - Sep 30, 2026", { sms: null });
-    const outcome = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, sep);
+    const outcome = await prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, sep);
     expect(outcome).toMatchObject({ ok: true, businessPerformance: { smsAttributedRevenue: null, emailAttributedRevenue: "$156,674.44" } });
   });
 
@@ -857,7 +860,7 @@ describe("Business performance summary values for the report cover", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "requestAnimationFrame"] });
     try {
       liveSummary("Sep 1, 2026 - Sep 30, 2026");
-      const result = prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, { startDate: "2026-04-01", endDate: "2026-04-30", previousStartDate: "2026-03-01", previousEndDate: "2026-03-31" });
+      const result = prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, { startDate: "2026-04-01", endDate: "2026-04-30", previousStartDate: "2026-03-01", previousEndDate: "2026-03-31" });
       await vi.advanceTimersByTimeAsync(60_000);
       const outcome = await result;
       expect(outcome.ok).toBe(false);
@@ -923,13 +926,13 @@ describe("report period from any Klaviyo Home state, for any client", () => {
 
   it("already on the report month (Club Furniture's state): proves it and never opens the picker", async () => {
     const home = klaviyoHome(alreadyOnOctober);
-    expect(outcomeText(await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, october))).toBe("ok");
+    expect(outcomeText(await prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, october))).toBe("ok");
     expect(home.opened()).toBe(0);
   });
 
   it("Last 30 days with a Custom comparison (Steven Dann, run c80dcbab): switches Time period to Custom and sets Oct 1–31, never touching the comparison fields", async () => {
     const home = klaviyoHome(stevenDannLive);
-    const outcome = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, october);
+    const outcome = await prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, october);
     expect(outcomeText(outcome)).toBe("ok");
     expect(outcome).toMatchObject({ ok: true, observedPeriod: { startDate: "2026-10-01", endDate: "2026-10-31" } });
     expect(home.timePeriod()).toBe("Custom");
@@ -942,27 +945,27 @@ describe("report period from any Klaviyo Home state, for any client", () => {
 
   it("never takes the comparison half for the report month, even before the selected range is painted", async () => {
     const home = klaviyoHome({ ...stevenDannLive, rendered: "Time period compared to Oct 1, 2026 - Oct 31, 2026" });
-    expect(outcomeText(await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, october))).toBe("ok");
+    expect(outcomeText(await prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, october))).toBe("ok");
     expect(home.opened()).toBeGreaterThan(0);
     expect(home.timeFields()).toEqual(["Oct 01, 2026", "Oct 31, 2026"]);
   }, 30_000);
 
   it("another calendar month left Custom (September) → October", async () => {
     const home = klaviyoHome({ timePeriod: "Custom", timeFields: ["Sep 01, 2026", "Sep 30, 2026"], comparison: "Previous period", comparisonFields: ["", ""], rendered: "Sep 1, 2026 - Sep 30, 2026 compared to previous period" });
-    expect(outcomeText(await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, october))).toBe("ok");
+    expect(outcomeText(await prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, october))).toBe("ok");
     expect(home.timeFields()).toEqual(["Oct 01, 2026", "Oct 31, 2026"]);
   }, 30_000);
 
   it("Apply restores Last 30 days once: the second round re-selects Custom, enters the month again and confirms it", async () => {
     const home = klaviyoHome({ ...stevenDannLive, restoreOnApply: "first" });
-    expect(outcomeText(await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, october))).toBe("ok");
+    expect(outcomeText(await prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, october))).toBe("ok");
     expect(home.applies()).toBe(2);
     expect(document.querySelector("header p")!.textContent).toBe("Oct 1, 2026 - Oct 31, 2026 compared to Oct 1, 2026 - Oct 31, 2026");
   }, 60_000);
 
   it("a period Klaviyo will not change is never captured, and both rounds are reported", async () => {
     klaviyoHome({ ...stevenDannLive, restoreOnApply: "always" });
-    const outcome = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, october);
+    const outcome = await prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, october);
     expect(outcome).toMatchObject({ ok: false, code: "REPORT_PERIOD_NOT_CONFIRMED" });
     expect(outcome.ok ? null : outcome.diagnostics?.periodSetting).toMatchObject({ rounds: [
       expect.objectContaining({ round: 1, pickerMode: "Last 30 days", applyClicked: true, retryReason: expect.any(String), renderedPeriodAfter: expect.stringContaining("Oct 7, 2026 - Nov 6, 2026") }),
@@ -972,9 +975,112 @@ describe("report period from any Klaviyo Home state, for any client", () => {
 
   it("the same report month comes out whichever client's state comes first: Club Furniture's, then Steven Dann's, on one tab", async () => {
     klaviyoHome(alreadyOnOctober);
-    expect(outcomeText(await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, october))).toBe("ok");
+    expect(outcomeText(await prepareDashboardCaptureDocument(PLACED_ORDER_OVERVIEW, october))).toBe("ok");
     const steven = klaviyoHome(stevenDannLive);
     expect(outcomeText(await prepareDashboardCaptureDocument(PLACED_ORDER_TOP_FLOWS, october))).toBe("ok");
     expect(steven.timeFields()).toEqual(["Oct 01, 2026", "Oct 31, 2026"]);
   }, 60_000);
+});
+
+/**
+ * Every Klaviyo Home section follows Home's page-level Conversion metric selector, not only Top Flows. Live, Adept
+ * Engraving (Client Setup: Placed Order, verified): the weekly Current/Previous Week overviews passed while Home showed
+ * Checkout Success. One shared normalization (the same code path as Top Flows) now sets Home to Client Setup's metric,
+ * waits for the summary card to re-render under it, re-verifies the exact period, and only then measures.
+ */
+describe("Klaviyo Home Conversion metric normalization for the Business performance summary (all Home sections)", () => {
+  const METRICS = ["Placed Order Value", "Checkout Success", "Placed Order", "Ordered Product"];
+  const weeklyCurrent = { startDate: "2026-12-11", endDate: "2026-12-17", previousStartDate: "2026-12-04", previousEndDate: "2026-12-10" };
+  // Weekly "Overview - Previous Week" is the overview adapter run on the shifted (previous) week.
+  const weeklyPrevious = { startDate: "2026-12-04", endDate: "2026-12-10", previousStartDate: "2026-11-27", previousEndDate: "2026-12-03" };
+  const RANGES = { monthly: "Jul 1, 2026 – Jul 31, 2026 compared to previous period", current: "Dec 11, 2026 – Dec 17, 2026 compared to previous period", previous: "Dec 4, 2026 – Dec 10, 2026 compared to previous period" };
+  const cleanups: Array<() => void> = [];
+  afterEach(() => { while (cleanups.length) cleanups.pop()!(); });
+
+  /** A Klaviyo-like selector: a portal listbox; choosing re-renders the summary card unless `rerender` is "never". */
+  function homeSelector(home: string, rerender: "replace" | "inner" | "never" = "replace") {
+    const state = { selections: [] as string[], opens: 0 };
+    const control = document.querySelector("header button[aria-haspopup=listbox]")!;
+    control.id = "metric-control"; control.innerHTML = `<span>${home}</span>`;
+    const listener = (event: Event) => {
+      const target = event.target as Element;
+      if (target.closest?.("#metric-control")) {
+        if (!document.getElementById("metric-listbox")) { state.opens += 1; document.body.insertAdjacentHTML("beforeend", `<div id="metric-listbox" role="listbox">${METRICS.map((metric) => `<div role="option"><span>${metric}</span></div>`).join("")}</div>`); }
+        return;
+      }
+      const option = target.closest?.("#metric-listbox [role=option]"); if (!option) return;
+      const chosen = option.textContent!.trim(); state.selections.push(chosen);
+      document.getElementById("metric-listbox")!.remove();
+      document.getElementById("metric-control")!.innerHTML = `<span>${chosen}</span>`;
+      if (rerender === "never") return;
+      window.setTimeout(() => {
+        const card = document.getElementById("summary-card")!;
+        if (rerender === "replace") card.outerHTML = card.outerHTML; else card.querySelector("div")!.insertAdjacentHTML("beforeend", "<span></span>");
+      }, 40);
+    };
+    document.addEventListener("click", listener, true);
+    cleanups.push(() => document.removeEventListener("click", listener, true));
+    return state;
+  }
+  const overview = (metric = "Placed Order") => dashboardTargetFor("overview", { conversionMetric: metric });
+
+  it.each([
+    ["Monthly Executive Summary", RANGES.monthly, period],
+    ["Weekly Overview - Current Week", RANGES.current, weeklyCurrent],
+    ["Weekly Overview - Previous Week", RANGES.previous, weeklyPrevious],
+  ])("%s: Home on Checkout Success is switched to Placed Order, re-rendered, period re-verified, then captured", async (_name, range, expected) => {
+    dashboard(range);
+    const selector = homeSelector("Checkout Success");
+    const result = await prepareDashboardCaptureDocument(overview(), expected, 2_000, 3_000);
+    expect(result).toMatchObject({ ok: true, targetRect: { conversionMetric: "Placed Order", width: 900, height: 532 } });
+    expect(selector.selections).toEqual(["Placed Order"]);
+    expect(document.querySelector("#metric-control")!.textContent).toBe("Placed Order");
+  });
+
+  it("a card that re-renders in place (no node replacement) also proves the switch", async () => {
+    dashboard(RANGES.current);
+    homeSelector("Checkout Success", "inner");
+    await expect(prepareDashboardCaptureDocument(overview(), weeklyCurrent, 2_000, 3_000)).resolves.toMatchObject({ ok: true, targetRect: { conversionMetric: "Placed Order" } });
+  });
+
+  it("Home already on Placed Order: the selector is never opened and the capture records Placed Order", async () => {
+    dashboard(RANGES.current);
+    const selector = homeSelector("Placed Order");
+    await expect(prepareDashboardCaptureDocument(overview(), weeklyCurrent, 2_000, 3_000)).resolves.toMatchObject({ ok: true, targetRect: { conversionMetric: "Placed Order" } });
+    expect(selector.opens).toBe(0); expect(selector.selections).toEqual([]);
+  });
+
+  it("the control changes but the summary card never re-renders: HOME_CONVERSION_METRIC_NOT_APPLIED (retryable), nothing captured", async () => {
+    dashboard(RANGES.current);
+    homeSelector("Checkout Success", "never");
+    const result = await prepareDashboardCaptureDocument(overview(), weeklyCurrent, 2_000, 1_200);
+    expect(result).toMatchObject({ ok: false, code: "HOME_CONVERSION_METRIC_NOT_APPLIED" });
+    expect(result).not.toHaveProperty("targetRect");
+  });
+
+  it("the exact metric only: Placed Order Value is never accepted for Placed Order", async () => {
+    dashboard(RANGES.monthly);
+    const selector = homeSelector("Placed Order Value");
+    await expect(prepareDashboardCaptureDocument(overview(), period, 2_000, 3_000)).resolves.toMatchObject({ ok: true, targetRect: { conversionMetric: "Placed Order" } });
+    expect(selector.selections).toEqual(["Placed Order"]);
+  });
+
+  it("Client Setup is authoritative: a client on Checkout Success is normalized to Checkout Success, never to a default", async () => {
+    dashboard(RANGES.current);
+    const selector = homeSelector("Placed Order");
+    await expect(prepareDashboardCaptureDocument(overview("Checkout Success"), weeklyCurrent, 2_000, 3_000)).resolves.toMatchObject({ ok: true, targetRect: { conversionMetric: "Checkout Success" } });
+    expect(selector.selections).toEqual(["Checkout Success"]);
+  });
+
+  it("no verified metric from Client Setup: every Home section fails closed with HOME_CONVERSION_METRIC_NOT_CONFIGURED", async () => {
+    dashboard(RANGES.current);
+    await expect(prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, weeklyCurrent, 2_000, 1_200)).resolves.toMatchObject({ ok: false, code: "HOME_CONVERSION_METRIC_NOT_CONFIGURED" });
+    await expect(prepareDashboardCaptureDocument(DASHBOARD_TARGETS.top_flows, weeklyCurrent, 2_000, 1_200)).resolves.toMatchObject({ ok: false, code: "HOME_CONVERSION_METRIC_NOT_CONFIGURED" });
+  });
+
+  it("one shared descriptor contract: every Home target carries Client Setup's metric", () => {
+    expect(dashboardTargetFor("overview", { conversionMetric: " Placed Order " }).expectedConversionMetric).toBe("Placed Order");
+    expect(dashboardTargetFor("top_flows", { conversionMetric: "Placed Order" }).expectedConversionMetric).toBe("Placed Order");
+    expect(dashboardTargetFor("overview", {}).expectedConversionMetric).toBeNull();
+  });
 });

@@ -5,7 +5,7 @@ export * from "./client-report-targets.js";
 export * from "./client-id.js";
 export * from "./client-deletion.js";
 import {
-  isAcceptedCapture, isValidIanaTimeZone, reportTypeOf, matchesReportCaptureSpec, isLegacyWeeklyReport, reportCaptureTypes, WEEKLY_SECTION_CONFIGURATION, WEEKLY_TEMPLATE_VERSION, weeklyContentSchema, REPORT_CAPTURE_SPEC_V1, reportCaptureSpecByScreenshotType, TOP_CAMPAIGNS_LIMIT, reportSectionKeySchema, screenshotSectionMapping,
+  homeCaptureMetricIssue, homeCaptureMetricIssues, isAcceptedCapture, isValidIanaTimeZone, reportTypeOf, matchesReportCaptureSpec, isLegacyWeeklyReport, reportCaptureTypes, WEEKLY_SECTION_CONFIGURATION, WEEKLY_TEMPLATE_VERSION, weeklyContentSchema, REPORT_CAPTURE_SPEC_V1, reportCaptureSpecByScreenshotType, TOP_CAMPAIGNS_LIMIT, reportSectionKeySchema, screenshotSectionMapping,
   type ClientSummary, type ReportDraft, type ReportMonth, type ReportSectionKey,
   type ReportStatus, type ReportValidationIssue, type ReportValidationState,
   reportDraftSchema, reportLifecycleEventSchema, type ReportLifecycleEvent,
@@ -18,6 +18,8 @@ export type ValidationIssueCode =
   | "REQUIRED_SCREENSHOT_MISSING" | "REQUIRED_SCREENSHOT_UNAPPROVED"
   | "REQUIRED_SCREENSHOT_PERIOD_UNCONFIRMED" | "REQUIRED_SCREENSHOT_ASSET_MISSING"
   | "DUPLICATE_SCREENSHOT_TYPE" | "DUPLICATE_SCREENSHOT_SOURCE" | "SCREENSHOT_SOURCE_PROOF_MISSING" | "SCREENSHOT_SOURCE_IDENTITY_MISMATCH" | "SCREENSHOT_SOURCE_URL_MISMATCH" | "SCREENSHOT_SOURCE_PERIOD_MISMATCH" | "DISABLED_SECTION_SCREENSHOT_PRESENT"
+  // Klaviyo Home captures: each must carry the report's conversion metric; a report never mixes two.
+  | "SCREENSHOT_CONVERSION_METRIC_MISMATCH" | "MIXED_CONVERSION_METRIC_CAPTURES"
   | "UNKNOWN_SECTION_CONFIGURATION"
   // Weekly reports only.
   | "REPORT_PERIOD_INCOMPLETE" | "INVALID_WEEKLY_PERIOD" | "SCREENSHOT_PERIOD_MISMATCH" | "WEEKLY_CONTENT_INVALID";
@@ -225,6 +227,9 @@ export function validateReportDraft(draft: ReportDraft, context: DomainContext):
     if (draft.sections[section] !== "disabled") validateSourceProof(screenshot, reportCaptureSpecByScreenshotType[screenshot.type], draft, issue);
   }
 
+  // One report, one conversion metric across every Home capture (Executive Summary / Overviews, Top Flows).
+  const homeMetrics = homeCaptureMetricIssues({ ...draft, screenshots: draft.screenshots.filter((shot) => shot.type !== "list_growth" && draft.sections[screenshotSectionMapping[shot.type]] !== "disabled") });
+  if (homeMetrics.metrics.length > 1) issue("MIXED_CONVERSION_METRIC_CAPTURES", "error", `Klaviyo Home captures in this report were taken under different conversion metrics (${homeMetrics.metrics.join(", ")}). Recapture them under the report's conversion metric.`);
   for (const [type, screenshots] of byType) {
     if (screenshots.length > 1) issue("DUPLICATE_SCREENSHOT_TYPE", "error", "More than one screenshot exists for the same type.", { screenshotType: type });
   }
@@ -285,6 +290,10 @@ function validateSourceProof(screenshot: ScreenshotRecord, spec: ReportCaptureSp
   if (spec.sourceFamily === "klaviyo-home" && screenshot.sourceUrl && !isKlaviyoHomeUrl(screenshot.sourceUrl)) {
     issue("SCREENSHOT_SOURCE_URL_MISMATCH", "error", `${spec.title} evidence must come from the Klaviyo Home dashboard.`, { screenshotType: screenshot.type });
   }
+  // Against the report's frozen metric snapshot only: a report created before snapshots is checked against Client Setup
+  // by the API (save + final generation) and the extension, which can read it.
+  const metricIssue = draft.client.conversionMetric ? homeCaptureMetricIssue(draft, screenshot.type, proof) : null;
+  if (metricIssue) issue("SCREENSHOT_CONVERSION_METRIC_MISMATCH", "error", `${spec.title}: ${metricIssue}`, { screenshotType: screenshot.type });
   const expected = expectedPeriod(spec, draft);
   if (JSON.stringify(proof.expectedPeriod) !== JSON.stringify(expected) || (expected !== null && JSON.stringify(proof.observedPeriod) !== JSON.stringify(expected))) {
     issue("SCREENSHOT_SOURCE_PERIOD_MISMATCH", "error", `${spec.title} screenshot source period does not match its capture policy.`, { screenshotType: screenshot.type });

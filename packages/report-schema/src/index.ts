@@ -172,6 +172,12 @@ export const screenshotSourceProofSchema = z.object({
   subscriberGrowth: subscriberGrowthEvidenceSchema.optional(),
   /** Executive Summary only: the Business performance summary values behind the report cover. Absent on older captures. */
   businessPerformance: businessPerformanceEvidenceSchema.optional(),
+  /**
+   * Klaviyo Home captures only: the Conversion metric Home showed (control and content verified) when this capture was
+   * taken. Home's values follow that page-level selector, so a Home capture without it cannot be tied to the report's
+   * metric. Absent on every non-Home proof and on Home captures made before the metric was verified.
+   */
+  conversionMetric: z.object({ label: z.string().trim().min(1) }).strict().optional(),
 });
 export type ScreenshotSourceProof = z.infer<typeof screenshotSourceProofSchema>;
 
@@ -224,6 +230,40 @@ export const reportCaptureSpecByScreenshotType: Readonly<Record<ScreenshotType, 
 } as Record<ScreenshotType, ReportCaptureSpec>;
 /** The Business performance summary captures: their proof may carry the card's DOM values. */
 export function isBusinessPerformanceType(type: ScreenshotType): boolean { return type === "overview" || type === "previous_period_overview"; }
+/** Every capture read from Klaviyo Home (Executive Summary / Overview current + previous, Top Flows, future Home cards). */
+export function isHomeCaptureType(type: ScreenshotType): boolean { return reportCaptureSpecByScreenshotType[type]?.sourceFamily === "klaviyo-home"; }
+const metricKey = (label: string | null | undefined) => (label ?? "").replace(/\s+/g, " ").trim().toLocaleLowerCase();
+/**
+ * The conversion metric a report's Home captures must be taken under: the report's own frozen client snapshot, else
+ * (reports created before snapshots) the client's current Client Setup label. Never the page's selection.
+ */
+export function reportConversionMetricLabel(report: { client: Pick<ReportDraft["client"], "conversionMetric"> }, clientSetupLabel?: string | null): string | null {
+  return report.client.conversionMetric?.label?.trim() || clientSetupLabel?.trim() || null;
+}
+/** Why one Home capture cannot belong to this report's conversion-metric contract; null when it can (or is not Home). */
+export function homeCaptureMetricIssue(report: { client: Pick<ReportDraft["client"], "conversionMetric"> }, type: ScreenshotType, proof: ScreenshotSourceProof | null | undefined, clientSetupLabel?: string | null): string | null {
+  if (!isHomeCaptureType(type)) return null;
+  const expected = reportConversionMetricLabel(report, clientSetupLabel);
+  const recorded = proof?.conversionMetric?.label ?? null;
+  if (!expected) return "The report has no configured conversion metric.";
+  if (!recorded) return `Captured before Klaviyo Home's conversion metric was verified; it must be recaptured under "${expected}".`;
+  if (metricKey(recorded) !== metricKey(expected)) return `Captured under "${recorded}", but this report uses "${expected}"; it must be recaptured.`;
+  return null;
+}
+/**
+ * One report never mixes conversion metrics across its Home captures: every Home capture must carry the report's own
+ * metric. Returns each offending capture plus the distinct metrics found.
+ */
+export function homeCaptureMetricIssues(report: { client: Pick<ReportDraft["client"], "conversionMetric">; screenshots: ReadonlyArray<Pick<ScreenshotRecord, "type" | "sourceProof">> }, clientSetupLabel?: string | null): { issues: Array<{ type: ScreenshotType; message: string }>; metrics: string[] } {
+  const home = report.screenshots.filter(({ type }) => isHomeCaptureType(type));
+  const metrics = [...new Set(home.map(({ sourceProof }) => sourceProof?.conversionMetric?.label?.trim() ?? "(unverified)"))];
+  const issues = home.flatMap(({ type, sourceProof }) => { const message = homeCaptureMetricIssue(report, type, sourceProof, clientSetupLabel); return message ? [{ type, message }] : []; });
+  return { issues, metrics };
+}
+/** A capture is current for this report when it matches its capture specification and, for Home, the report's metric. */
+export function captureMatchesReport(report: { client: Pick<ReportDraft["client"], "conversionMetric"> }, type: ScreenshotType, proof: ScreenshotSourceProof | null | undefined, clientSetupLabel?: string | null): boolean {
+  return matchesReportCaptureSpec(type, proof) && homeCaptureMetricIssue(report, type, proof, clientSetupLabel) === null;
+}
 export function createScreenshotSourceProof(type: ScreenshotType, period: ReportPeriod, listing?: { scope: "all_forms" | "email_welcome_flows"; entities?: Array<{ id: string; name: string; channel: "email" }> }, campaigns: ScreenshotSourceProof["campaigns"] = null, subscriberGrowth: SubscriberGrowthEvidence | null = null, businessPerformance: BusinessPerformanceEvidence | null = null): ScreenshotSourceProof {
   const spec = reportCaptureSpecByScreenshotType[type];
   const expectedPeriod = spec.datePolicy === "EXACT_MONTH" ? { startDate: period.startDate, endDate: period.endDate }
@@ -242,6 +282,8 @@ export function matchesReportCaptureSpec(type: ScreenshotType, proof: Screenshot
   const subscriberGrowthEvidenceMatches = type === "email_subscriber_growth" ? subscriberGrowthEvidenceSchema.safeParse(proof?.subscriberGrowth).success : proof?.subscriberGrowth === undefined;
   // Business performance values belong to the Business performance summary captures alone (the Executive Summary, and
   // weekly-v2's Previous Week overview); optional there (older captures), well-formed when present.
+  // The Home conversion metric belongs to Home captures alone.
+  if (!isHomeCaptureType(type) && proof?.conversionMetric !== undefined) return false;
   const businessPerformanceMatches = isBusinessPerformanceType(type) ? proof?.businessPerformance === undefined || businessPerformanceEvidenceSchema.safeParse(proof.businessPerformance).success : proof?.businessPerformance === undefined;
   return Boolean(proof && listingMatches && deliverabilityEvidenceMatches && subscriberGrowthEvidenceMatches && businessPerformanceMatches && proof.captureSpecVersion === REPORT_CAPTURE_SPEC_VERSION && proof.sectionKey === spec.key && proof.sourceIdentity === spec.sourceIdentity && proof.sourceFamily === spec.sourceFamily && proof.semanticCard === spec.semanticCard && proof.semanticTab === spec.semanticTab && proof.datePolicy === spec.datePolicy);
 }
@@ -964,6 +1006,11 @@ export function reportCover(report: Pick<ReportDraft, "client" | "reportMonth" |
   if (!shot.periodConfirmed || !proof || !matchesReportCaptureSpec("overview", proof) || JSON.stringify(proof.observedPeriod) !== JSON.stringify(exact) || JSON.stringify(proof.expectedPeriod) !== JSON.stringify(exact)) {
     return source(`The Executive Summary capture is not verified for ${exact.startDate} – ${exact.endDate}.`);
   }
+  // Cover and weekly summary values follow Home's Conversion metric: only a capture under the report's own metric counts.
+  // Checked here against the frozen snapshot; a report created before snapshots is held to Client Setup's metric by the
+  // API's final-generation gate, which runs before the cover is built.
+  const metricIssue = report.client.conversionMetric ? homeCaptureMetricIssue(report, "overview", proof) : null;
+  if (metricIssue) return source(`The Executive Summary values cannot be used: ${metricIssue}`);
   const verified = verifyBusinessPerformance(proof.businessPerformance, report.client.currency);
   if (!verified.ok) return verified;
   const currency = report.client.currency!;

@@ -2,10 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { ApiError, createApiClient } from "@tention/api-client";
 import { InMemoryReportDraftRepository, upsertScreenshotMetadata } from "@tention/report-domain";
-import { createScreenshotSourceProof, type ReportDraft, type ScreenshotRecord, type ScreenshotSourceProof, type ScreenshotType } from "@tention/report-schema";
+import { createScreenshotSourceProof as baseProof, isHomeCaptureType, type ReportDraft, type ScreenshotRecord, type ScreenshotSourceProof, type ScreenshotType } from "@tention/report-schema";
 import { buildApp } from "./app.js";
 import { InMemoryScreenshotStorage } from "./storage/screenshot-storage.js";
 import { InMemoryPdfArtifactStorage } from "./storage/pdf-artifact-storage.js";
+
+// A verified Klaviyo Home capture records the Conversion metric Home showed; these fixtures' clients use Placed Order.
+const createScreenshotSourceProof = (...args: Parameters<typeof baseProof>) => { const proof = baseProof(...args); return isHomeCaptureType(args[0]) ? { ...proof, conversionMetric: { label: "Placed Order" } } : proof; };
 
 /**
  * Contract between the extension's real API client and the real API for a

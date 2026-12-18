@@ -6,7 +6,7 @@ import {
   InMemoryClientReportTargetsRepository, InMemoryReportDraftRepository,
   type ClientDeletionRepository, type ClientReportTargetsRepository, type ReportDraftRepository,
 } from "@tention/report-domain";
-import { createScreenshotSourceProof, type ReportDraft, type ScreenshotType } from "@tention/report-schema";
+import { createScreenshotSourceProof as baseProof, isHomeCaptureType, type ReportDraft, type ScreenshotType } from "@tention/report-schema";
 import { buildApp } from "../app.js";
 import { InMemoryScreenshotStorage } from "../storage/screenshot-storage.js";
 import { InMemoryPdfArtifactStorage } from "../storage/pdf-artifact-storage.js";
@@ -18,6 +18,9 @@ import { PostgresClientReportTargetsRepository } from "../db/postgres-client-rep
 import { PostgresClientDeletionRepository } from "../db/postgres-client-deletion-repository.js";
 import { SUMMARY_EVIDENCE } from "./business-performance.js";
 import { FakeDrive, ROOT } from "./fake-drive.js";
+
+// A verified Klaviyo Home capture records the Conversion metric Home showed; these fixtures' clients use Placed Order.
+const createScreenshotSourceProof = (...args: Parameters<typeof baseProof>) => { const proof = baseProof(...args); return isHomeCaptureType(args[0]) ? { ...proof, conversionMetric: { label: "Placed Order" } } : proof; };
 
 /**
  * Multi-user harness: the real API (routes, repositories, generation lock, Drive/Doc delivery code) over either the

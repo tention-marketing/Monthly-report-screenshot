@@ -1,13 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { InMemoryClientReportTargetsRepository, InMemoryReportDraftRepository } from "@tention/report-domain";
-import { clientReportTargetsInputSchema, createScreenshotSourceProof, type ReportDraft, type ScreenshotType } from "@tention/report-schema";
+import { clientReportTargetsInputSchema, createScreenshotSourceProof as baseProof, isHomeCaptureType, type ReportDraft, type ScreenshotType } from "@tention/report-schema";
 import { buildApp } from "./app.js";
 import { InMemoryPdfArtifactStorage } from "./storage/pdf-artifact-storage.js";
 import { InMemoryScreenshotStorage } from "./storage/screenshot-storage.js";
 import { GoogleDrivePdfDelivery } from "./delivery/google-drive-delivery.js";
 import { PREVIOUS_WEEK_EVIDENCE, SUMMARY_EVIDENCE, WEEKLY_SUMMARY_EVIDENCE } from "./test-support/business-performance.js";
 import { FakeDrive, FOLDER, GOOGLE_DOC, ROOT } from "./test-support/fake-drive.js";
+
+// A verified Klaviyo Home capture records the Conversion metric Home showed; these fixtures' clients use Placed Order.
+const createScreenshotSourceProof = (...args: Parameters<typeof baseProof>) => { const proof = baseProof(...args); return isHomeCaptureType(args[0]) ? { ...proof, conversionMetric: { label: "Placed Order" } } : proof; };
 
 /**
  * Weekly reports end to end through the real API: creation and identity, capture saving, automatic generation, the

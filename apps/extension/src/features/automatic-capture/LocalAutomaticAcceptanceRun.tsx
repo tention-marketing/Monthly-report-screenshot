@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { MIN_KLAVIYO_VIEWPORT_WIDTH, formatZoom, klaviyoViewportTooNarrowMessage, type KlaviyoViewportNormalization, type KlaviyoZoomRestore } from "./klaviyo-viewport.js";
-import { checkWeeklyShares, createScreenshotSourceProof, isBusinessPerformanceType, matchesReportCaptureSpec, reportTypeOf, screenshotSourceProofSchema, verifyBusinessPerformance, type BusinessPerformanceEvidence, type ClientReportTargets, type ReportDraft, type ReportPeriod, type ScreenshotType } from "@tention/report-schema";
+import { captureMatchesReport, checkWeeklyShares, createScreenshotSourceProof, isBusinessPerformanceType, isHomeCaptureType, matchesReportCaptureSpec, reportConversionMetricLabel, reportTypeOf, screenshotSourceProofSchema, verifyBusinessPerformance, type BusinessPerformanceEvidence, type ClientReportTargets, type ReportDraft, type ReportPeriod, type ScreenshotType } from "@tention/report-schema";
 import type { ApiClient, AutomaticCaptureSectionResult } from "@tention/api-client";
 import type { AutoCaptureFailureState, AutoCaptureService, AutoCaptureState, ExecutiveSummaryAutoCaptureRequest } from "./auto-capture-service.js";
 import type { ChecklistItem } from "../report-checklist/checklist.js";
@@ -41,7 +41,7 @@ const MAX_ATTEMPTS = 5;
 /** The final recovery level's bounded pause before rebuilding the section from scratch. */
 const COOL_DOWN_MS = 3_000;
 /** The report itself refused the capture (wrong client, wrong month, section not enabled): a retry cannot help. */
-const PERMANENT_SAVE_CODES = new Set(["REPORT_CLIENT_MISMATCH", "REPORT_MONTH_MISMATCH", "AUTOMATIC_SECTION_NOT_ENABLED", "REPORT_NOT_FOUND", "REPORT_GENERATING"]);
+const PERMANENT_SAVE_CODES = new Set(["REPORT_CLIENT_MISMATCH", "REPORT_MONTH_MISMATCH", "AUTOMATIC_SECTION_NOT_ENABLED", "REPORT_NOT_FOUND", "REPORT_GENERATING", "HOME_CAPTURE_CONVERSION_METRIC_MISMATCH"]);
 const EXTENSION_BUILD = typeof __TENTION_BUILD__ === "string" ? __TENTION_BUILD__ : "unbundled";
 
 const semantic: Partial<Record<ScreenshotType, { card: string; view: string | null }>> = {
@@ -128,6 +128,9 @@ export function LocalAutomaticAcceptanceRun({ api, report, targets, plan, servic
     } catch (error) { setRunError(errorMessage(error, "Automatic capture could not be started.")); setRunning(false); return; }
     // The canonical report each section is saved on; its version advances with every saved section.
     let canonical: ReportDraft = report;
+    // The conversion metric every Klaviyo Home capture of this report is normalized to: the report's own snapshot, else
+    // Client Setup's (reports created before snapshots). Never the page's selection, never a default.
+    const reportMetric = reportConversionMetricLabel(report, targets?.profile?.conversionMetric.label ?? null);
     // Dev-only diagnostics; production keeps the attempt record in memory and the passed capture on the report.
     const saveDiagnostics = (section: ScreenshotType, result: AutomaticCaptureSectionResult) => diagnostics ? api.saveLocalAutomaticCaptureSection(id, section, result) : Promise.resolve();
 
@@ -179,7 +182,7 @@ export function LocalAutomaticAcceptanceRun({ api, report, targets, plan, servic
           // canonical source navigation; no prior DOM or capture state is reused. A new attempt id makes any write
           // from an abandoned earlier attempt of this section ignored.
           stage = "NAVIGATION";
-          const request: ExecutiveSummaryAutoCaptureRequest = { reportId: report.id, screenshotType: target.adapterType, accountUrl: sourceUrl, period: target.period, clientName: report.client.name, clientTimezone: report.client.timezone, conversionMetric: targets?.profile?.conversionMetric.label ?? "Placed Order", desiredCampaignCount: TOP_CAMPAIGN_ROW_COUNT, attemptId: crypto.randomUUID(), recovery: { level: recovery.level, actions: recovery.actions, previousFailure: recovery.previousFailure } };
+          const request: ExecutiveSummaryAutoCaptureRequest = { reportId: report.id, screenshotType: target.adapterType, accountUrl: sourceUrl, period: target.period, clientName: report.client.name, clientTimezone: report.client.timezone, ...(reportMetric ? { conversionMetric: reportMetric } : {}), desiredCampaignCount: TOP_CAMPAIGN_ROW_COUNT, attemptId: crypto.randomUUID(), recovery: { level: recovery.level, actions: recovery.actions, previousFailure: recovery.previousFailure } };
           lastRequest = request;
           if (recovery.actions.includes("release-capture-state")) await service.clearAll?.().catch(() => undefined);
           if (recovery.actions.includes("cool-down-before-retry")) await new Promise((resolve) => window.setTimeout(resolve, COOL_DOWN_MS));
@@ -232,6 +235,15 @@ export function LocalAutomaticAcceptanceRun({ api, report, targets, plan, servic
             }
             if (!evidence || issues.length) throw Object.assign(new Error(`Report cover values could not be verified: ${issues.join(" ")}`), { code: "EXECUTIVE_SUMMARY_METRICS_UNVERIFIED", diagnostics: { businessPerformance: evidence, businessPerformanceIssues: issues } });
             proof = createScreenshotSourceProof(type, report.period, undefined, null, null, evidence);
+          }
+          // Klaviyo Home captures carry the Conversion metric the adapter verified (control and content) — and only the
+          // report's own metric: a report never holds Home captures from two metrics.
+          if (isHomeCaptureType(type)) {
+            const verified = (state.target as DashboardTargetBounds).conversionMetric ?? null;
+            if (!reportMetric || !verified || verified.replace(/\s+/g, " ").trim().toLocaleLowerCase() !== reportMetric.replace(/\s+/g, " ").trim().toLocaleLowerCase()) {
+              throw Object.assign(new Error(`Klaviyo Home's conversion metric was not verified as "${reportMetric ?? "(not configured)"}" for this capture (adapter reported ${verified ? `"${verified}"` : "none"}).`), { code: "HOME_CONVERSION_METRIC_NOT_APPLIED" });
+            }
+            proof = { ...proof, conversionMetric: { label: reportMetric } };
           }
           const proofShape = screenshotSourceProofSchema.safeParse(proof);
           if (!proofShape.success) throw Object.assign(new Error(`Source proof failed schema validation: ${proofShape.error.issues.map((issue) => `${issue.path.join(".")}: ${issue.message}`).join("; ")}`), { code: "SOURCE_PROOF_SCHEMA_INVALID", permanent: true });
@@ -373,7 +385,7 @@ export function LocalAutomaticAcceptanceRun({ api, report, targets, plan, servic
   const confirmedCaptures = canonicalReport ? allSections.flatMap((item) => {
     const type = item.screenshotType;
     const screenshot = type ? canonicalReport.screenshots.find((record) => record.type === type) : undefined;
-    return screenshot && type && matchesReportCaptureSpec(type, screenshot.sourceProof)
+    return screenshot && type && captureMatchesReport(canonicalReport, type, screenshot.sourceProof, targets?.profile?.conversionMetric.label ?? null)
       && screenshot.clientId === canonicalReport.client.id && screenshot.reportMonth.year === canonicalReport.reportMonth.year && screenshot.reportMonth.month === canonicalReport.reportMonth.month
       ? [screenshot] : [];
   }) : [];

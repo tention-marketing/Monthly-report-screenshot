@@ -22,7 +22,11 @@ export type DashboardFailureCode =
   | "TOP_FLOWS_NO_DATA"
   | "TOP_FLOWS_NON_QUALIFYING_ROW_IN_VIEW"
   | "TOP_FLOWS_CONVERSION_METRIC_MISMATCH"
-  | "TOP_FLOWS_CONVERSION_METRIC_NOT_CONFIGURED"
+  | "HOME_CONVERSION_METRIC_NOT_CONFIGURED"
+  | "HOME_CONVERSION_METRIC_CONTROL_NOT_FOUND"
+  | "HOME_CONVERSION_METRIC_NOT_AVAILABLE"
+  | "HOME_CONVERSION_METRIC_AMBIGUOUS"
+  | "HOME_CONVERSION_METRIC_NOT_APPLIED"
   | "KLAVIYO_VIEWPORT_TOO_NARROW"
   | "TARGET_NOT_VISIBLE"
   | "TARGET_BOUNDS_INVALID"
@@ -36,6 +40,8 @@ export interface DashboardTargetBounds {
   availableRowCount?: number; includedRowCount?: number;
   visibleControls?: Array<Record<string, string | boolean | null>>;
   stageTimingsMs?: Record<string, number>;
+  /** The Conversion metric Klaviyo Home showed (control and content verified) when this target was measured. */
+  conversionMetric?: string;
   /** Geometry only (no text): how the page and target were laid out when measured. */
   layoutEvidence?: Record<string, unknown>;
 }
@@ -81,10 +87,11 @@ export const DASHBOARD_TARGETS: Readonly<Record<DashboardScreenshotType, Dashboa
   top_flows: definition("top_flows", "top-performing-flows", "Top performing flows", "TOP_PERFORMING_FLOWS_NOT_FOUND", TOP_FLOW_ROW_COUNT),
 };
 
-/** The descriptor sent to the page: the shared target plus, for Top Flows, the client's verified conversion metric. */
+/** The descriptor sent to the page: the shared Home target plus the client's verified conversion metric (Client Setup). */
 export function dashboardTargetFor(screenshotType: DashboardScreenshotType, options: { conversionMetric?: string | null } = {}): DashboardTargetDefinition {
   const base = DASHBOARD_TARGETS[screenshotType];
-  return screenshotType === "top_flows" ? { ...base, expectedConversionMetric: options.conversionMetric?.trim() || null } : base;
+  // Every Home target: all Home values follow Home's Conversion metric.
+  return { ...base, expectedConversionMetric: options.conversionMetric?.trim() || null };
 }
 
 export function isDashboardScreenshotType(value: ScreenshotType): value is DashboardScreenshotType {
@@ -120,6 +127,8 @@ export async function prepareDashboardCaptureDocument(
       const stageTimingsMs: Record<string, number> = {};
       // What the Time period step saw and did; every failure from that stage on carries it.
       let periodDiagnostics: Record<string, unknown> | null = null;
+      // What the Home Conversion metric step saw and did (Top Flows); every failure from that stage on carries it.
+      let metricDiagnostics: Record<string, unknown> | null = null;
       // Every re-positioning step (scroller, scroll delta, target and visible-area geometry) for failure diagnostics.
       const positioning: Record<string, unknown>[] = [];
       // Top Flows only: viewport geometry, header/table rects, and every candidate row with why it was or was not counted.
@@ -158,13 +167,13 @@ export async function prepareDashboardCaptureDocument(
         // The descriptor crosses Chrome's serialization boundary with the
         // injected function; do not access module imports in this failure path.
         const expectedSourceIdentity = target.sourceIdentity;
-        return { code, message: redact(message), failureStage, ...(periodDiagnostics ? { periodSetting: periodDiagnostics } : {}), ...(positioning.length ? { positioning: positioning.slice(-6) } : {}), ...(selection ? { selection: JSON.parse(JSON.stringify(selection, (key, value) => key === "text" && typeof value === "string" ? redact(value) : value)) } : {}), stageTimingsMs: { ...stageTimingsMs, totalMs: Math.max(0, Math.round(performance.now() - operationStartedAt)) }, currentUrl: safeUrl, expectedUrl: safeUrl, expectedSourceIdentity, expectedPeriod: { startDate: expected.startDate, endDate: expected.endDate }, observedPeriod: periodControl ? visibleText(periodControl) : null, dateControlState: periodControl ? { text: visibleText(periodControl), tag: periodControl.tagName.toLowerCase(), role: periodControl.getAttribute("role"), ariaLabel: redact(periodControl.getAttribute("aria-label") ?? "") } : null, dateDialogState: dateDialog ? visibleText(dateDialog).slice(0, 1000) : null, headings, tableHeaders, expectedSemanticCard: target.heading, expectedView: "default", visibleControls: controls, loading: Array.from(document.querySelectorAll("[aria-busy=true],[role=progressbar],[data-loading=true],[data-asc=Spinner]")).some(isVisible), usableRowCount: table?.querySelectorAll("tbody tr,[role=rowgroup] [role=row]").length ?? null, pageHtml: bodyClone.outerHTML.slice(0, 40_000), cardHtml: sanitizeHtml(card), viewRegionHtml: sanitizeHtml(table?.parentElement ?? null) };
+        return { code, message: redact(message), failureStage, ...(periodDiagnostics ? { periodSetting: periodDiagnostics } : {}), ...(metricDiagnostics ? { conversionMetricControl: metricDiagnostics } : {}), ...(positioning.length ? { positioning: positioning.slice(-6) } : {}), ...(selection ? { selection: JSON.parse(JSON.stringify(selection, (key, value) => key === "text" && typeof value === "string" ? redact(value) : value)) } : {}), stageTimingsMs: { ...stageTimingsMs, totalMs: Math.max(0, Math.round(performance.now() - operationStartedAt)) }, currentUrl: safeUrl, expectedUrl: safeUrl, expectedSourceIdentity, expectedPeriod: { startDate: expected.startDate, endDate: expected.endDate }, observedPeriod: periodControl ? visibleText(periodControl) : null, dateControlState: periodControl ? { text: visibleText(periodControl), tag: periodControl.tagName.toLowerCase(), role: periodControl.getAttribute("role"), ariaLabel: redact(periodControl.getAttribute("aria-label") ?? "") } : null, dateDialogState: dateDialog ? visibleText(dateDialog).slice(0, 1000) : null, headings, tableHeaders, expectedSemanticCard: target.heading, expectedView: "default", visibleControls: controls, loading: Array.from(document.querySelectorAll("[aria-busy=true],[role=progressbar],[data-loading=true],[data-asc=Spinner]")).some(isVisible), usableRowCount: table?.querySelectorAll("tbody tr,[role=rowgroup] [role=row]").length ?? null, pageHtml: bodyClone.outerHTML.slice(0, 40_000), cardHtml: sanitizeHtml(card), viewRegionHtml: sanitizeHtml(table?.parentElement ?? null) };
       };
       const fail = (code: DashboardFailureCode, message: string): DashboardAdapterResult => ({ ok: false, code, message, diagnostics: (() => { try { return diagnosticSnapshot(code, message); } catch (error) { return { snapshotError: error instanceof Error ? error.message : String(error) }; } })() });
       try {
         const normalize = (value: string | null | undefined) => (value ?? "").replace(/\s+/g, " ").trim().toLocaleLowerCase();
-        // Top Flows' conversion column is named by the client's verified metric; without it nothing can prove that column.
-        if (target.screenshotType === "top_flows" && !normalize(target.expectedConversionMetric)) return fail("TOP_FLOWS_CONVERSION_METRIC_NOT_CONFIGURED", "Top performing flows needs the client's verified conversion metric from Client Setup to verify its conversion column.");
+        // Every Klaviyo Home value follows Home's Conversion metric; without the client's verified metric nothing can be proven.
+        if (!normalize(target.expectedConversionMetric)) return fail("HOME_CONVERSION_METRIC_NOT_CONFIGURED", `${target.heading} needs the client's verified conversion metric from Client Setup; Klaviyo Home's values depend on it.`);
         const visible =(element: Element) => (element as HTMLElement).innerText?.trim() || element.textContent?.trim() || "";
         const name = (element: Element) => [element.getAttribute("aria-label"), element.getAttribute("aria-labelledby")?.split(/\s+/).map((id) => document.getElementById(id)?.textContent ?? "").join(" "), visible(element)].filter(Boolean).join(" ");
         // Verbatim copy of campaigns-capture's exported parser (drift-tested): one contiguous range, never two loose dates.
@@ -397,6 +406,7 @@ export async function prepareDashboardCaptureDocument(
         // Nothing may cover the page when it is captured: a left-open picker would hide the card.
         if (openDialogs().length && !await dismissPicker()) return fail("TARGET_NOT_VISIBLE", "A Klaviyo picker stayed open over the dashboard.");
         stageTimingsMs.periodSetMs = Math.max(0, Math.round(performance.now() - periodStartedAt));
+
         const headings = () => Array.from(document.querySelectorAll("h1, h2, h3, h4, h5, h6, [role=heading]"));
         const includes = (text: string, phrase: string) => normalize(text).includes(normalize(phrase));
         const hasCardStructure = (candidate: Element) => {
@@ -741,6 +751,205 @@ export async function prepareDashboardCaptureDocument(
           .some((element) => { const style = getComputedStyle(element); const bounds = element.getBoundingClientRect(); return style.display !== "none" && style.visibility !== "hidden" && bounds.width > 0 && bounds.height > 0; });
         const hasVisibleLoading = () => Array.from(document.querySelectorAll("[aria-busy=true],[role=progressbar],[data-loading=true],[data-asc=Spinner]"))
           .some((element) => { const style = getComputedStyle(element); const bounds = element.getBoundingClientRect(); return style.display !== "none" && style.visibility !== "hidden" && bounds.width > 0 && bounds.height > 0; });
+        /*
+         * Klaviyo Home's Conversion metric control is a temporary page state; Client Setup's verified metric is
+         * authoritative. When the target carries that metric, the control is normalized to it (exact option only) before
+         * anything is measured. Every probe re-queries the live page: Klaviyo replaces the control, its popup and the
+         * cards when the metric changes, so no element reference outlives one probe.
+         */
+        const METRIC_CONTROL = "button,select,input,[role=combobox],[role=button],[aria-haspopup]";
+        const METRIC_POPUP = "[role=listbox],[role=menu],dialog,[role=dialog],[data-popper-placement]";
+        const METRIC_OPTION = "[role=option],[role=menuitem],[role=menuitemradio],[role=menuitemcheckbox],li,button,[role=button]";
+        const textNames = (element: Element) => new Set([element, ...Array.from(element.querySelectorAll("*"))].map((node) => normalize(separatedText(node))).filter(Boolean));
+        const isMetricLabelText = (value: string) => value === "conversion metric" || value === "conversion metric:";
+        const accessibleLabel = (element: Element) => normalize([
+          element.getAttribute("aria-label"),
+          element.getAttribute("aria-labelledby")?.split(/\s+/).map((id) => document.getElementById(id)?.textContent ?? "").join(" "),
+          element.id && typeof CSS !== "undefined" && CSS.escape ? Array.from(document.querySelectorAll(`label[for="${CSS.escape(element.id)}"]`)).map((label) => label.textContent ?? "").join(" ") : "",
+        ].filter(Boolean).join(" "));
+        const metricControl = (): Element | null => {
+          renderedCache.clear();
+          const time = periodControl();
+          const usable = (element: Element) => shown(element) && !element.closest(METRIC_POPUP) && !(time && (element === time || element.contains(time) || time.contains(element)));
+          const outermost = (elements: Element[]) => elements.filter((element) => !elements.some((other) => other !== element && other.contains(element)));
+          // 1. A control named "Conversion metric" (aria-label, aria-labelledby or <label for>).
+          const named = outermost(Array.from(document.querySelectorAll(METRIC_CONTROL)).filter((element) => usable(element) && accessibleLabel(element).includes("conversion metric")));
+          if (named.length === 1) return named[0]!;
+          // 2. The control a painted "Conversion metric" label belongs to: the label's own control, or the only control
+          //    in the label's nearest container that holds one.
+          const labels = Array.from(document.querySelectorAll("span,label,p,div,legend,dt,h1,h2,h3,h4,h5,h6,[role=heading]")).filter((element) => shown(element) && isMetricLabelText(normalize(separatedText(element))));
+          for (const label of labels) {
+            const own = label.closest(METRIC_CONTROL);
+            if (own && usable(own)) return own;
+            for (let scope = label.parentElement, depth = 0; scope && depth < 4 && scope !== document.body && !isDashboardShell(scope); scope = scope.parentElement, depth += 1) {
+              const controls = outermost(Array.from(scope.querySelectorAll(METRIC_CONTROL)).filter(usable));
+              if (controls.length === 1) return controls[0]!;
+              if (controls.length > 1) break;
+            }
+          }
+          return null;
+        };
+        // The landmark that holds whole cards: a label's container search never reaches it.
+        function isDashboardShell(element: Element) { return element.tagName === "MAIN" || element.getAttribute("role") === "main" || Boolean(element.querySelector("h1,h2,h3,h4,h5,h6,[role=heading]") && element.querySelector("table,[role=table],[role=grid]")); }
+        const metricValueOf = (control: Element) => {
+          if (control instanceof HTMLSelectElement) return normalize(control.selectedOptions[0]?.text ?? "");
+          if (control instanceof HTMLInputElement) return normalize(control.value);
+          const text = normalize(separatedText(control)).replace(/^conversion metric:?\s*/, "").trim();
+          return text || normalize(control.getAttribute("aria-label")).replace(/^conversion metric:?\s*/, "").trim();
+        };
+        // The control shows the metric when its value, or one nested element's whole text, is exactly the metric
+        // (a longer name that merely starts with the metric never proves it).
+        const controlShows = (control: Element, metric: string) => metricValueOf(control) === metric || textNames(control).has(metric);
+        const press = async (element: Element, stopWhen?: () => boolean) => {
+          (element as HTMLElement).scrollIntoView?.({ block: "nearest", inline: "nearest", behavior: "auto" });
+          const fire = (type: string) => { const init = { bubbles: true, cancelable: true, button: 0 }; element.dispatchEvent(type.startsWith("pointer") && typeof PointerEvent === "function" ? new PointerEvent(type, { ...init, pointerType: "mouse", isPrimary: true }) : new MouseEvent(type, init)); };
+          // Some Klaviyo menus open on pointer down, others on click; a menu already open after pointer down is not toggled shut.
+          fire("pointerdown"); fire("mousedown"); await nextFrame();
+          if (stopWhen?.()) return;
+          fire("pointerup"); fire("mouseup"); (element as HTMLElement).click(); await nextFrame();
+        };
+        const closeMetricPopup = async () => {
+          for (let tries = 0; tries < 3 && metricPopups().length; tries += 1) { (document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true })); await pause(150); }
+        };
+        const metricPopups = () => { renderedCache.clear(); return Array.from(document.querySelectorAll(METRIC_POPUP)).filter((element) => shown(element) && !/time period|date range|reporting period/i.test(name(element))); };
+        if (target.expectedConversionMetric) {
+          failureStage = "CONVERSION_METRIC";
+          const metricStartedAt = performance.now();
+          const wanted = normalize(target.expectedConversionMetric);
+          const record: Record<string, unknown> = { expectedMetric: target.expectedConversionMetric }; metricDiagnostics = record;
+          const describeControl = (control: Element) => ({ tag: control.tagName.toLowerCase(), role: control.getAttribute("role"), ariaLabel: (control.getAttribute("aria-label") ?? "").slice(0, 80), hasPopup: control.getAttribute("aria-haspopup"), expanded: control.getAttribute("aria-expanded"), text: separatedText(control).replace(/\s+/g, " ").slice(0, 80) });
+          const control = await poll(metricControl, 5_000);
+          if (!control) {
+            record.controlFound = false;
+            record.labels = Array.from(document.querySelectorAll("span,label,p,div")).filter((element) => isMetricLabelText(normalize(separatedText(element)))).slice(0, 4).map((element) => ({ tag: element.tagName.toLowerCase(), parentHtml: sanitizeControlHtml(element.parentElement) }));
+            return fail("HOME_CONVERSION_METRIC_CONTROL_NOT_FOUND", "Klaviyo Home's Conversion metric control was not found, so the client's conversion metric could not be verified. Nothing was captured.");
+          }
+          record.controlFound = true; record.control = describeControl(control); record.valueBefore = metricValueOf(control);
+          record.matchedBefore = controlShows(control, wanted);
+          // Re-render watch on the target card, started before the option is clicked so no update is missed.
+          let observer: MutationObserver | null = null; let cardBefore: Element | null = null; let mutations = 0; let lastMutationAt = 0;
+          const watchContent = () => {
+            if (observer) return;
+            cardBefore = structuralCard()?.card ?? null;
+            // Only the card's own content, or the card itself being removed/replaced, counts; the selector's portal or
+            // any other change elsewhere on the page never proves the card re-rendered.
+            observer = new MutationObserver((list) => {
+              for (const entry of list) {
+                const card = cardBefore; if (!card) continue;
+                const removedCard = Array.from(entry.removedNodes).some((node) => node === card || node.contains(card));
+                if (card.contains(entry.target) || removedCard) { mutations += 1; lastMutationAt = Date.now(); }
+              }
+            });
+            observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+          };
+          const stopWatching = () => { observer?.disconnect(); observer = null; };
+          const contentSettled = async () => {
+            const startedAt = Date.now();
+            const rerendered = () => !cardBefore || mutations > 0 || !cardBefore.isConnected;
+            const settled = await poll(() => {
+              const card = structuralCard()?.card ?? null;
+              return rerendered() && card && !cardLoading(card) && Date.now() - lastMutationAt >= 500 ? true : null;
+            }, periodConfirmTimeoutMs);
+            return { contentRerendered: rerendered(), contentReplaced: Boolean(cardBefore && !(cardBefore as Element).isConnected), contentMutations: mutations, contentSettled: Boolean(settled), contentSettleMs: Date.now() - startedAt };
+          };
+          if (!record.matchedBefore) {
+            // Open the selector (re-opened once if Klaviyo re-renders it shut), then choose the one exact option.
+            const options = () => {
+              renderedCache.clear();
+              const current = metricControl();
+              const all = Array.from(document.querySelectorAll(METRIC_OPTION)).filter((element) => shown(element) && (element.closest(METRIC_POPUP) || !openedFrom.has(element)) && element !== current && !(current && (current.contains(element) || element.contains(current))));
+              return all;
+            };
+            const exactOptions = () => {
+              const matching = options().filter((element) => textNames(element).has(wanted));
+              // One option per choice: a wrapper (li around its button) is not a second option.
+              return matching.filter((element) => !matching.some((other) => other !== element && element.contains(other)));
+            };
+            let openedFrom = new Set<Element>(Array.from(document.querySelectorAll("*")));
+            const openAttempts: Array<Record<string, unknown>> = []; record.openAttempts = openAttempts;
+            let found: Element[] = []; let searched = false;
+            for (let attempt = 0; attempt < 3 && found.length === 0; attempt += 1) {
+              const live = metricControl(); if (!live) break;
+              if (controlShows(live, wanted)) break; // Klaviyo already switched (e.g. a late restore of the saved metric).
+              if (!metricPopups().length || attempt > 0) {
+                if (metricPopups().length) await closeMetricPopup();
+                openedFrom = new Set<Element>(Array.from(document.querySelectorAll("*")));
+                await press(live, () => metricPopups().length > 0 || options().length > 0);
+              }
+              // Wait for the option list to appear and stop changing (Klaviyo loads metrics asynchronously).
+              let lastCount = -1; let steady = 0;
+              const listed = await poll(() => {
+                if (exactOptions().length) return true;
+                const count = options().length; steady = count > 0 && count === lastCount ? steady + 1 : 0; lastCount = count;
+                return steady >= 3 ? true : null;
+              }, 4_000);
+              found = exactOptions();
+              // A searchable selector may list only part of the metrics: search for the exact name, then read again.
+              const search = Array.from(document.querySelectorAll("input")).find((input) => shown(input) && (input.closest(METRIC_POPUP) || !openedFrom.has(input)) && /^(?:text|search|)$/.test(input.type)) as HTMLInputElement | undefined;
+              if (!found.length && search && !searched) {
+                searched = true; search.focus();
+                Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(search, target.expectedConversionMetric.trim());
+                search.dispatchEvent(new Event("input", { bubbles: true })); search.dispatchEvent(new Event("change", { bubbles: true }));
+                await poll(() => exactOptions().length > 0 || null, 3_000);
+                found = exactOptions();
+              }
+              openAttempts.push({ attempt: attempt + 1, popupOpen: metricPopups().length > 0, listed: Boolean(listed), optionCount: options().length, exactMatches: found.length, searched,
+                options: options().map((element) => separatedText(element).replace(/\s+/g, " ").slice(0, 60)).filter(Boolean).slice(0, 30) });
+              if (!found.length && options().length > 0 && lastCount > 0 && steady >= 3) break; // a full, settled list without the metric
+            }
+            const live = metricControl();
+            if (live && controlShows(live, wanted)) record.alreadySwitched = true;
+            else if (found.length > 1) {
+              await closeMetricPopup();
+              return fail("HOME_CONVERSION_METRIC_AMBIGUOUS", `Klaviyo Home lists more than one "${target.expectedConversionMetric}" conversion metric, and the verified one cannot be told apart by name. Nothing was captured.`);
+            } else if (!found.length) {
+              await closeMetricPopup();
+              if (!openAttempts.some((entry) => entry.optionCount)) return fail("HOME_CONVERSION_METRIC_CONTROL_NOT_FOUND", "Klaviyo Home's Conversion metric selector did not open, so the client's conversion metric could not be selected. Nothing was captured.");
+              return fail("HOME_CONVERSION_METRIC_NOT_AVAILABLE", `Klaviyo Home's Conversion metric selector does not list "${target.expectedConversionMetric}". Nothing was captured.`);
+            } else {
+              // Klaviyo re-renders the control (and closes the popup) once the metric is applied: re-query until it shows it.
+              // The option is re-found right before each click; a click that landed on a node Klaviyo had already
+              // replaced (or left the popup open) is repeated on the live option, never on a stale reference.
+              const shows = () => { const current = metricControl(); return current && controlShows(current, wanted) ? true : null; };
+              let applied: true | null = null; const picks: Array<Record<string, unknown>> = []; record.picks = picks;
+              for (let pick = 0; pick < 3 && !applied; pick += 1) {
+                let live = exactOptions();
+                if (!live.length && !metricPopups().length) { const opener = metricControl(); if (opener) { await press(opener, () => exactOptions().length > 0); await poll(() => exactOptions().length > 0 || null, 3_000); live = exactOptions(); } }
+                if (live.length !== 1) { picks.push({ pick: pick + 1, exactMatches: live.length }); if (shows()) applied = true; break; }
+                const option = live[0]!;
+                record.optionChosen = separatedText(option).replace(/\s+/g, " ").slice(0, 60);
+                watchContent();
+                await press(option);
+                applied = await poll(shows, 1_500);
+                picks.push({ pick: pick + 1, applied: Boolean(applied), optionDetached: !option.isConnected, popupOpen: metricPopups().length > 0 });
+                if (!applied && option.isConnected && !metricPopups().length) break; // a valid click: Klaviyo is just slow
+              }
+              if (!applied) applied = await poll(shows, Math.max(3_000, Math.min(periodConfirmTimeoutMs, 10_000)));
+              const current = metricControl();
+              record.valueAfter = current ? metricValueOf(current) : null; record.controlReplaced = Boolean(current && current !== control);
+              if (!applied) { await closeMetricPopup(); return fail("HOME_CONVERSION_METRIC_NOT_APPLIED", `Klaviyo Home did not switch its Conversion metric to "${target.expectedConversionMetric}" after it was selected. Nothing was captured.`); }
+            }
+            if (metricPopups().length) await closeMetricPopup();
+            // The control alone is not proof: the target card must re-render after the switch (its old values were
+            // computed under the previous metric) and then settle, not loading, before anything is measured.
+            const content = await contentSettled();
+            stopWatching();
+            Object.assign(record, content);
+            if (!content.contentRerendered) return fail("HOME_CONVERSION_METRIC_NOT_APPLIED", `Klaviyo Home switched its Conversion metric to "${target.expectedConversionMetric}", but ${target.heading} did not re-render. Nothing was captured.`);
+            // A metric change re-renders the page; the report period must still be the one set above.
+            if (!await poll(() => verifyDashboardPeriod() || null, Math.min(periodConfirmTimeoutMs, 10_000))) return fail("REPORT_PERIOD_NOT_CONFIRMED", "Klaviyo did not keep the selected report period after the conversion metric was set.");
+            record.switched = true;
+          }
+          const after = metricControl(); record.valueVerified = after ? metricValueOf(after) : null;
+          stageTimingsMs.conversionMetricMs = Math.max(0, Math.round(performance.now() - metricStartedAt));
+        }
+        function sanitizeControlHtml(source: Element | null) {
+          if (!source) return null;
+          const clone = source.cloneNode(true) as Element;
+          clone.querySelectorAll("script,style,svg,input,textarea").forEach((element) => element.remove());
+          for (const element of [clone, ...Array.from(clone.querySelectorAll("*"))]) for (const attribute of Array.from(element.attributes)) if (!["role", "aria-label", "aria-haspopup", "aria-expanded", "aria-labelledby", "id", "for"].includes(attribute.name)) element.removeAttribute(attribute.name);
+          return clone.outerHTML.slice(0, 2_000);
+        }
         failureStage = "CARD_RESOLUTION";
         const cardResolveStartedAt = performance.now();
         let resolved = findDashboardCard();
@@ -753,6 +962,36 @@ export async function prepareDashboardCaptureDocument(
         if (!resolved && structuralCard()) { periodDiagnostics = { ...(periodDiagnostics ?? {}), cardPeriodText: paintedText(structuralCard()!.card).slice(0, 200) }; return fail("REPORT_PERIOD_NOT_CONFIRMED", `The ${target.heading} card did not show the selected report month.`); }
         if (!resolved || cardLoading(resolved.card)) return fail("DASHBOARD_PAGE_NOT_READY", `The ${target.heading} content did not finish rendering on Klaviyo Overview.`);
         stageTimingsMs.cardResolveMs = Math.max(0, Math.round(performance.now() - cardResolveStartedAt));
+        if (target.screenshotType === "top_flows" && target.expectedConversionMetric) {
+          // Both must show the client's metric before anything is measured: the Home control AND the flow table's
+          // conversion column. After a switch Klaviyo may re-render the table later than the control, so the live page is
+          // re-read until both agree (bounded), never captured from a table still showing the previous metric.
+          failureStage = "CONVERSION_METRIC_VERIFY";
+          const wanted = normalize(target.expectedConversionMetric);
+          let lastHeader: FlowHeaderResolution | null = null; let lastControl: string | null = null;
+          const agreed = await poll(() => {
+            const card = findDashboardCard(); const current = metricControl();
+            lastControl = current ? metricValueOf(current) : null;
+            if (!card) return null;
+            lastHeader = resolveFlowHeader(card.card);
+            // No flow-table header at all on an unchanged page: nothing to wait for here; the measurement reports it.
+            if (!lastHeader.header && !metricDiagnostics?.switched && current && controlShows(current, wanted)) return "no-header";
+            return lastHeader.headerMatched && current && controlShows(current, wanted) ? true : null;
+          }, metricDiagnostics?.switched ? periodConfirmTimeoutMs : Math.min(periodConfirmTimeoutMs, 6_000));
+          const record = metricDiagnostics ?? {}; metricDiagnostics = record;
+          const header = lastHeader as FlowHeaderResolution | null;
+          record.controlVerified = lastControl; record.tableHeaderVerified = Boolean(agreed);
+          record.tableMetricHeaders = header ? header.observedMetricHeaders : null;
+          if (!agreed) {
+            if (lastControl === null || !(lastControl === wanted || (metricControl() && controlShows(metricControl()!, wanted)))) return fail("HOME_CONVERSION_METRIC_NOT_APPLIED", `Klaviyo Home's Conversion metric control no longer shows "${target.expectedConversionMetric}". Nothing was captured.`);
+            if (header && header.header && !header.headerMatched) {
+              selection = { decision: "metric_mismatch", reason: "the flow table did not re-render to the verified conversion metric", headerSemantics: headerSemanticsOf(header, null) };
+              const failure = fail("TOP_FLOWS_CONVERSION_METRIC_MISMATCH", `Klaviyo Home shows "${target.expectedConversionMetric}" but Top performing flows still shows ${header.observedMetricHeaders.map((text) => `"${text}"`).join(", ") || "no conversion column"} after waiting for it to update. Nothing was captured.`);
+              return failure.ok ? failure : { ...failure, diagnostics: { ...(failure.diagnostics ?? {}), expectedMetric: target.expectedConversionMetric, observedMetricHeaders: header.observedMetricHeaders, observedHeaders: header.observedHeaders, rejectionReason: header.rejectionReason } };
+            }
+            // No resolvable header yet: the measurement below reports it with its own semantic code.
+          }
+        }
         failureStage = "CONTENT_READY";
         const contentReadyStartedAt = performance.now();
         const scrollStartedAt = performance.now();
@@ -839,11 +1078,13 @@ export async function prepareDashboardCaptureDocument(
             stageTimingsMs.contentReadyMs = Math.max(0, Math.round(performance.now() - contentReadyStartedAt));
             stageTimingsMs.totalMs = Math.max(0, Math.round(performance.now() - operationStartedAt));
             // Report cover values: DOM text of this verified card only (never OCR, never another card or period).
+            // The capture is taken now: the Home control must still show the client's metric (re-read, never cached).
+            if (target.expectedConversionMetric) { const live = metricControl(); if (!live || !controlShows(live, normalize(target.expectedConversionMetric))) return fail("HOME_CONVERSION_METRIC_NOT_APPLIED", `Klaviyo Home's Conversion metric control no longer shows "${target.expectedConversionMetric}". Nothing was captured.`); }
             const performance_ = target.screenshotType === "overview" ? readBusinessPerformance(resolved.card) : null;
             // Success evidence is geometry only: row text stays out of it.
             const recorded = selection as Record<string, unknown> | null;
             const selectionGeometry = recorded ? { ...recorded, candidates: (recorded.candidates as Array<Record<string, unknown>> | undefined)?.map(({ text: _text, ...rest }) => rest) } : null;
-            return { ...(performance_ ? { businessPerformance: performance_.evidence, businessPerformanceIssues: performance_.issues, businessPerformanceReadout: performance_.readout } : {}), ok: true, sourceUrl: window.location.href, targetRect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, layoutViewportWidth: layoutWidth, visibleControls, stageTimingsMs: { ...stageTimingsMs }, layoutEvidence: { ...layoutEvidence(resolved.card, resolved.heading), ...(selectionGeometry ? { selection: selectionGeometry } : {}) }, ...(measurement.availableRowCount === undefined ? {} : { availableRowCount: measurement.availableRowCount, includedRowCount: measurement.includedRowCount }) }, observedPeriod: { startDate: expected.startDate, endDate: expected.endDate } };
+            return { ...(performance_ ? { businessPerformance: performance_.evidence, businessPerformanceIssues: performance_.issues, businessPerformanceReadout: performance_.readout } : {}), ok: true, sourceUrl: window.location.href, targetRect: { ...(target.expectedConversionMetric ? { conversionMetric: target.expectedConversionMetric.trim() } : {}), x: rect.x, y: rect.y, width: rect.width, height: rect.height, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, layoutViewportWidth: layoutWidth, visibleControls, stageTimingsMs: { ...stageTimingsMs }, layoutEvidence: { ...layoutEvidence(resolved.card, resolved.heading), ...(selectionGeometry ? { selection: selectionGeometry } : {}), ...(metricDiagnostics ? { conversionMetricControl: JSON.parse(JSON.stringify(metricDiagnostics, (key, value) => key === "options" ? undefined : value)) } : {}) }, ...(measurement.availableRowCount === undefined ? {} : { availableRowCount: measurement.availableRowCount, includedRowCount: measurement.includedRowCount }) }, observedPeriod: { startDate: expected.startDate, endDate: expected.endDate } };
           }
         }
         if (lastIssue) return measurementFailure(lastIssue);

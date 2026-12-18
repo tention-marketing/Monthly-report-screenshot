@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ApiError, type ApiClient } from "@tention/api-client";
-import { createScreenshotSourceProof, type ClientReportTargets, type ReportDraft, type ScreenshotType, type SubscriberGrowthEvidence } from "@tention/report-schema";
+import { createScreenshotSourceProof, isHomeCaptureType, reportConversionMetricLabel, type ClientReportTargets, type ReportDraft, type ScreenshotType, type SubscriberGrowthEvidence } from "@tention/report-schema";
 import { formatCalendarRange } from "../../lib/dates/month-options.js";
 import type { CaptureService, ActiveCaptureTab, CapturedImage } from "./capture-service.js";
 import { mapDisplayedCropToImage, mapViewportCropToImage, selectionFromDrag, type CropRectangle } from "./crop-geometry.js";
@@ -171,7 +171,7 @@ export function CaptureWorkflow({
     try {
       if (!isAutomaticKlaviyoScreenshotType(screenshotType)) return;
       const configuredSourceUrl = configuredAutomaticCaptureUrl(screenshotType, clientTargets);
-      const state = await automaticCaptureService.start({ reportId: report.id, screenshotType, accountUrl: configuredSourceUrl, period: report.period, clientName: report.client.name, clientTimezone: report.client.timezone, conversionMetric: clientTargets?.profile?.conversionMetric.label ?? "Placed Order", desiredCampaignCount: TOP_CAMPAIGN_ROW_COUNT });
+      const state = await automaticCaptureService.start({ reportId: report.id, screenshotType, accountUrl: configuredSourceUrl, period: report.period, clientName: report.client.name, clientTimezone: report.client.timezone, ...(reportConversionMetricLabel(report, clientTargets?.profile?.conversionMetric.label ?? null) ? { conversionMetric: reportConversionMetricLabel(report, clientTargets?.profile?.conversionMetric.label ?? null)! } : {}), desiredCampaignCount: TOP_CAMPAIGN_ROW_COUNT });
       applyAutomaticState(state);
       if (state.stage === "preparing" || state.stage === "capturing") setAutoPolling(true);
     } catch (caught) { setBusy(false); setAutoPolling(false); setError(message(caught, automationMessage("CAPTURE_FAILED"))); }
@@ -233,6 +233,17 @@ export function CaptureWorkflow({
     finally { setBusy(false); }
   }
 
+  /**
+   * A Klaviyo Home capture records the Conversion metric only when the automatic adapter verified this report's own
+   * metric on the page (control and content). A manual Home crop carries none and stays stale until recaptured.
+   */
+  function withHomeMetric(proof: ReturnType<typeof createScreenshotSourceProof>): ReturnType<typeof createScreenshotSourceProof> {
+    if (!isHomeCaptureType(screenshotType)) return proof;
+    const expected = reportConversionMetricLabel(report, clientTargets?.profile?.conversionMetric.label ?? null);
+    const verified = automaticTarget && "conversionMetric" in automaticTarget ? automaticTarget.conversionMetric ?? null : null;
+    const key = (value: string) => value.replace(/\s+/g, " ").trim().toLocaleLowerCase();
+    return expected && verified && key(expected) === key(verified) ? { ...proof, conversionMetric: { label: expected } } : proof;
+  }
   async function approveAndUpload() {
     if (!croppedImage || !captured || !periodConfirmed) return;
     let operation: CaptureUploadStatus["operation"] = "PUT screenshot";
@@ -242,8 +253,8 @@ export function CaptureWorkflow({
       const canonical = await api.uploadScreenshotImage(report.id, screenshotType, {
         expectedVersion: report.version, periodConfirmed: true,
         sourceUrl: captured.sourceUrl,
-        sourceProof: createScreenshotSourceProof(screenshotType, report.period, screenshotType === "signup_form" ? { scope: "all_forms" }
-          : screenshotType === "welcome_flow" ? { scope: "email_welcome_flows", entities: clientTargets?.welcomeFlowListing?.flows ?? [] } : undefined, screenshotType === "top_campaigns" ? campaignsEvidence : null, screenshotType === "email_subscriber_growth" ? subscriberGrowthEvidence : null),
+        sourceProof: withHomeMetric(createScreenshotSourceProof(screenshotType, report.period, screenshotType === "signup_form" ? { scope: "all_forms" }
+          : screenshotType === "welcome_flow" ? { scope: "email_welcome_flows", entities: clientTargets?.welcomeFlowListing?.flows ?? [] } : undefined, screenshotType === "top_campaigns" ? campaignsEvidence : null, screenshotType === "email_subscriber_growth" ? subscriberGrowthEvidence : null)),
         image: croppedImage,
       });
       operation = "GET canonical draft";
@@ -377,8 +388,12 @@ function automationMessage(code: AutoCaptureFailureState["code"]): string {
     TOP_PERFORMING_FLOWS_NOT_FOUND: "Top performing flows could not be verified. Use Capture Manually.",
     TOP_FLOW_ROWS_NOT_FOUND: "Top performing flows did not show its table header and visible flow rows for the selected month. Use Capture Manually.",
     TOP_FLOWS_NO_DATA: "Klaviyo Home shows no usable rows in Top performing flows for the selected month. Nothing was captured.",
-    TOP_FLOWS_CONVERSION_METRIC_MISMATCH: "Top performing flows shows a different conversion metric than this client's verified metric. Select the client's metric in Klaviyo Home's Conversion metric control, or correct Client Setup. Nothing was captured.",
-    TOP_FLOWS_CONVERSION_METRIC_NOT_CONFIGURED: "This client's conversion metric is not configured in Client Setup, so Top performing flows cannot be verified. Nothing was captured.",
+    TOP_FLOWS_CONVERSION_METRIC_MISMATCH: "Klaviyo Home was set to this client's conversion metric, but Top performing flows did not update to it. Nothing was captured; it will be retried.",
+    HOME_CONVERSION_METRIC_CONTROL_NOT_FOUND: "Klaviyo Home's Conversion metric control was not found. Nothing was captured.",
+    HOME_CONVERSION_METRIC_NOT_AVAILABLE: "Klaviyo Home's Conversion metric list does not include this client's configured metric. Nothing was captured.",
+    HOME_CONVERSION_METRIC_AMBIGUOUS: "Klaviyo Home lists more than one metric with this client's configured metric name. Nothing was captured.",
+    HOME_CONVERSION_METRIC_NOT_APPLIED: "Klaviyo Home did not switch to this client's conversion metric. Nothing was captured; it will be retried.",
+    HOME_CONVERSION_METRIC_NOT_CONFIGURED: "This client's conversion metric is not configured in Client Setup, so Klaviyo Home's values cannot be verified. Nothing was captured.",
     TARGET_NOT_VISIBLE: "The verified dashboard target is not fully visible. Use Capture Manually.",
     TARGET_LAYOUT_NOT_STABLE: "The verified dashboard target did not stabilize. Use Capture Manually.",
     KLAVIYO_PAGE_ADAPTER_ERROR: "The Klaviyo dashboard helper failed. Use Capture Manually.",

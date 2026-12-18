@@ -2,7 +2,9 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, type ApiClient } from "@tention/api-client";
-import { clientReportSnapshot, clientReportTargetsSchema, clientSetupBlockers, clientSetupStatus, createScreenshotSourceProof, REPORT_CAPTURE_SPEC_V1, type ClientReportTargets, type ReportDraft, type ScreenshotType } from "@tention/report-schema";
+import { clientReportSnapshot, clientReportTargetsSchema, clientSetupBlockers, clientSetupStatus, createScreenshotSourceProof as baseProof, isHomeCaptureType, REPORT_CAPTURE_SPEC_V1, type ClientReportTargets, type ReportDraft, type ScreenshotType } from "@tention/report-schema";
+// A verified Klaviyo Home capture records the Conversion metric Home showed: the fixtures' clients use Placed Order.
+const createScreenshotSourceProof = (...args: Parameters<typeof baseProof>) => { const proof = baseProof(...args); return isHomeCaptureType(args[0]) ? { ...proof, conversionMetric: { label: "Placed Order" } } : proof; };
 import { deriveNewClientId } from "../lib/client-id.js";
 import { getWeeklyReportPeriodEnding } from "@tention/report-core";
 import { cleanTargetInput, targetInput } from "../features/clients/client-targets.js";
@@ -46,7 +48,7 @@ const runnerScreenshotTypes = [
 function runnerReport(approvedTypes: readonly ScreenshotType[] = []): ReportDraft {
   return {
     ...report,
-    client: { id: "autoled", name: "AutoLEDTech.com", timezone: "America/New_York", currency: null },
+    client: { id: "autoled", name: "AutoLEDTech.com", timezone: "America/New_York", currency: null, conversionMetric: { label: "Placed Order", providerMetricId: "AutoPO" } },
     reportMonth: { year: 2026, month: 7 },
     period: { startDate: "2026-07-01", endDate: "2026-07-31", previousStartDate: "2026-06-01", previousEndDate: "2026-06-30" },
     sections: { ...NINE_SECTION_CONFIGURATION },
@@ -632,7 +634,10 @@ describe("extension report workflow", () => {
     expect(within(done).getByRole("button", { name: "Open Final PDF" })).toBeInTheDocument();
   });
   it("does not generate at 9/9 approved and reviewed while currency and the Placed Order metric ID are unconfigured", async () => {
-    const ready = { ...runnerReport(runnerScreenshotTypes), status: "ready_for_review" as const, version: 11 };
+    const base = runnerReport(runnerScreenshotTypes);
+    // A report created before metric snapshots: its metric comes from Client Setup, whose provider ID is unset.
+    const { conversionMetric: _snapshot, ...client } = base.client;
+    const ready = { ...base, client, status: "ready_for_review" as const, version: 11 };
     const api = mockApi({ listReportDrafts: vi.fn().mockResolvedValue([ready]), getReportDraft: vi.fn().mockResolvedValue(ready), generatePdf: vi.fn(), autoGenerateFinalReport: vi.fn() });
     const user = userEvent.setup(); renderApp(api);
     await user.click(await screen.findByRole("button", { name: "Open Report" }));
@@ -3344,7 +3349,7 @@ describe("one Start Automatic Capture click runs every section with no review ga
     return {
       request, stage: "review_ready", sourceTabId: 7, detectedPeriod: visible,
       periodEvidence: { startDate: draft.period.startDate, endDate: draft.period.endDate, ...(type === "month_comparison" ? { comparisonStartDate: draft.period.previousStartDate, comparisonEndDate: draft.period.previousEndDate } : {}) },
-      target: { x: 0, y: 0, width: 720, height: 450, viewportWidth: 1440, viewportHeight: 900, availableRowCount: type === "top_campaigns" ? 3 : type === "top_flows" ? 5 : undefined, includedRowCount: type === "top_campaigns" ? 3 : type === "top_flows" ? 5 : undefined, visibleControls: [] },
+      target: { ...(request.conversionMetric ? { conversionMetric: request.conversionMetric } : {}), x: 0, y: 0, width: 720, height: 450, viewportWidth: 1440, viewportHeight: 900, availableRowCount: type === "top_campaigns" ? 3 : type === "top_flows" ? 5 : undefined, includedRowCount: type === "top_campaigns" ? 3 : type === "top_flows" ? 5 : undefined, visibleControls: [] },
       captured: { sourceUrl: type === "top_campaigns" ? "https://www.klaviyo.com/omnicampaigns" : type === "email_subscriber_growth" ? SG_URL : type === "overview" || type === "top_flows" ? "https://www.klaviyo.com/dashboard" : type === "deliverability" ? "https://www.klaviyo.com/analytics/deliverability/email/score" : "https://www.klaviyo.com/analytics/dashboards/verified-test-source", isKlaviyo: true, dataUrl: "data:image/png;base64,AA==" },
       ...(type === "overview" ? { businessPerformanceEvidence: { totalRevenue: "$584,032.35", totalAttributedRevenue: "$173,849.26", emailAttributedRevenue: "$156,674.44", smsAttributedRevenue: "$17,174.82", campaignRevenue: "$56,527.51", flowRevenue: "$117,321.75", visiblePeriodText: visible } } : {}),
       ...(type === "top_campaigns" ? { campaignsEvidence: { accountIdentity: draft.client.name, clientTimezone: draft.client.timezone, visibleMetricLabel: "Placed Order", rankingMethod: "klaviyo-native-sort" as const, eligibleRowCount: 3, includedRowCount: 3,

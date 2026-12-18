@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { createScreenshotSourceProof, type ReportDraft } from "@tention/report-schema";
+import { createScreenshotSourceProof as baseProof, isHomeCaptureType, type ReportDraft } from "@tention/report-schema";
+// A verified Klaviyo Home capture records the Conversion metric Home showed; these fixtures' reports use Placed Order.
+const createScreenshotSourceProof = (...args: Parameters<typeof baseProof>) => { const proof = baseProof(...args); return isHomeCaptureType(args[0]) ? { ...proof, conversionMetric: { label: "Placed Order" } } : proof; };
 import {
   createReportDraft, InMemoryReportDraftRepository, ReportPersistenceError,
   upsertScreenshotMetadata,
@@ -7,7 +9,7 @@ import {
 
 const now = new Date("2026-09-09T12:00:00Z");
 const createDraft = (id = crypto.randomUUID(), clientId = "client-1", month = 8): ReportDraft => createReportDraft({
-  client: { id: clientId, name: "Orion", timezone: "Asia/Kolkata", currency: null },
+  client: { id: clientId, name: "Orion", timezone: "Asia/Kolkata", currency: null, conversionMetric: { label: "Placed Order", providerMetricId: "PO1234" } },
   reportMonth: { year: 2026, month }, sections: { executive_summary: "optional" },
 }, { now, id });
 
