@@ -5,7 +5,7 @@ export const TOP_CAMPAIGN_ROW_COUNT = TOP_CAMPAIGNS_LIMIT;
 export type CampaignsFailureCode =
   | "CAMPAIGNS_ROUTE_REQUIRED" | "CAMPAIGNS_PAGE_NOT_READY" | "CAMPAIGNS_ACCOUNT_UNPROVEN"
   | "CAMPAIGNS_DATE_CONTROL_NOT_FOUND" | "REPORT_PERIOD_NOT_CONFIRMED" | "CAMPAIGNS_METRIC_UNPROVEN"
-  | "TOP_CAMPAIGNS_NO_DATA" | "TOP_CAMPAIGNS_INCOMPLETE_RESULT_SET" | "TOP_CAMPAIGNS_UNSTABLE"
+  | "TOP_CAMPAIGNS_NO_DATA" | "TOP_CAMPAIGNS_ROWS_UNREADABLE" | "TOP_CAMPAIGNS_INCOMPLETE_RESULT_SET" | "TOP_CAMPAIGNS_UNSTABLE"
   | "TOP_CAMPAIGNS_ROWS_NOT_VISIBLE" | "TARGET_NOT_VISIBLE" | "TARGET_LAYOUT_NOT_STABLE" | "KLAVIYO_PAGE_ADAPTER_ERROR"
   | "TOP_CAMPAIGNS_STATUS_FILTER_NOT_FOUND" | "TOP_CAMPAIGNS_STATUS_MENU_NOT_OPENED" | "TOP_CAMPAIGNS_STATUS_FILTER_NOT_APPLIED" | "TOP_CAMPAIGNS_SORT_UNPROVEN" | "TOP_CAMPAIGNS_NON_SENT_ROW_IN_VIEW";
 
@@ -27,16 +27,31 @@ export type CampaignsAdapterResult =
   | { ok: true; sourceUrl: string; targetRect: CampaignTargetBounds; observedPeriod: { startDate: string; endDate: string }; evidence: CampaignsEvidence }
   | { ok: false; code: CampaignsFailureCode; message: string; diagnostics?: Record<string, unknown> };
 
-/** Pure, locale-tolerant numeric parser used by both DOM adapter and tests. */
-export function parseCampaignRevenue(value: string | null | undefined): number | null {
-  const text = (value ?? "").replace(/\s+/g, " ").trim();
-  if (!text || /^(?:—|-|n\/?a|null)$/i.test(text)) return null;
-  const token = text.match(/(?:[A-Z]{3}\s*)?[$€£]?\s*\(?-?[\d,.]+\)?/);
+/**
+ * A Placed Order cell's monetary value. Klaviyo can render subtext in the same cell ("$1,293.77 19 recipients"), so
+ * the first CURRENCY-MARKED token is the value (symbol or ISO code, before or after the digits); a bare number counts
+ * only when it is the whole cell. "—", "", "n/a" are no value (null, never 0); "$0.00" is a confirmed zero. Grouping
+ * and decimal separators are read from their positions ("1,293.77", "1.293,77"). The displayed token is kept for
+ * evidence; only `amount` is compared.
+ */
+export function parseCampaignMoney(value: string | null | undefined): { display: string; amount: number } | null {
+  const moneyText = (value ?? "").normalize("NFKC").replace(/\s+/g, " ").trim();
+  if (!moneyText || /^(?:—|–|-|n\/?a|null)$/i.test(moneyText)) return null;
+  const number = "\\(?-?(?:\\d{1,3}(?:[,.]\\d{3}(?!\\d))+(?:[.,]\\d{1,2})?|\\d+(?:[.,]\\d{1,2})?)\\)?";
+  const symbol = "(?:[A-Z]{1,3}\\$|[$€£¥₹₩₺₽]|kr\\.?|zł|CHF)";
+  const marked = moneyText.match(new RegExp(`(?:[A-Z]{3}\\s?)?${symbol}\\s?${number}|${number}\\s?(?:${symbol}|[A-Z]{3}\\b)|[A-Z]{3}\\s?${number}`));
+  const token = marked ? marked[0] : (moneyText.match(new RegExp(`^${number}$`)) ?? [null])[0];
   if (!token) return null;
-  const normalized = token[0].replace(/[A-Z$€£\s,]/gi, "").replace(/[()]/g, "");
+  const digits = token.replace(/[^\d,.-]/g, "").replace(/^[.,]+|[.,]+$/g, "");
+  const lastComma = digits.lastIndexOf(","); const lastDot = digits.lastIndexOf(".");
+  const decimalComma = lastComma > lastDot && (lastDot >= 0 || /,\d{1,2}$/.test(digits));
+  const normalized = decimalComma ? `${digits.slice(0, lastComma).replace(/[.,]/g, "")}.${digits.slice(lastComma + 1)}`
+    : (digits.match(/\./g) ?? []).length > 1 ? digits.replace(/[.,]/g, "") : digits.replace(/,/g, "");
   const amount = Number(normalized);
-  return Number.isFinite(amount) ? amount : null;
+  return Number.isFinite(amount) ? { display: token.trim(), amount } : null;
 }
+/** Pure, locale-tolerant numeric parser used by both DOM adapter and tests. */
+export function parseCampaignRevenue(value: string | null | undefined): number | null { const money = parseCampaignMoney(value); return money ? money.amount : null; }
 
 /**
  * Resolves a campaign's channel from the Type cell's visible text and semantic metadata (aria-label, title,
@@ -147,15 +162,23 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
       // nothing at module scope exists in the page. These are verbatim copies of the
       // exported, unit-tested helpers; campaigns-capture.dom.test.ts runs this
       // function serialized to keep both in step.
-      function parseCampaignRevenue(value: string | null | undefined): number | null {
-        const text = (value ?? "").replace(/\s+/g, " ").trim();
-        if (!text || /^(?:—|-|n\/?a|null)$/i.test(text)) return null;
-        const token = text.match(/(?:[A-Z]{3}\s*)?[$€£]?\s*\(?-?[\d,.]+\)?/);
+      function parseCampaignMoney(value: string | null | undefined): { display: string; amount: number } | null {
+        const moneyText = (value ?? "").normalize("NFKC").replace(/\s+/g, " ").trim();
+        if (!moneyText || /^(?:—|–|-|n\/?a|null)$/i.test(moneyText)) return null;
+        const number = "\\(?-?(?:\\d{1,3}(?:[,.]\\d{3}(?!\\d))+(?:[.,]\\d{1,2})?|\\d+(?:[.,]\\d{1,2})?)\\)?";
+        const symbol = "(?:[A-Z]{1,3}\\$|[$€£¥₹₩₺₽]|kr\\.?|zł|CHF)";
+        const marked = moneyText.match(new RegExp(`(?:[A-Z]{3}\\s?)?${symbol}\\s?${number}|${number}\\s?(?:${symbol}|[A-Z]{3}\\b)|[A-Z]{3}\\s?${number}`));
+        const token = marked ? marked[0] : (moneyText.match(new RegExp(`^${number}$`)) ?? [null])[0];
         if (!token) return null;
-        const normalized = token[0].replace(/[A-Z$€£\s,]/gi, "").replace(/[()]/g, "");
+        const digits = token.replace(/[^\d,.-]/g, "").replace(/^[.,]+|[.,]+$/g, "");
+        const lastComma = digits.lastIndexOf(","); const lastDot = digits.lastIndexOf(".");
+        const decimalComma = lastComma > lastDot && (lastDot >= 0 || /,\d{1,2}$/.test(digits));
+        const normalized = decimalComma ? `${digits.slice(0, lastComma).replace(/[.,]/g, "")}.${digits.slice(lastComma + 1)}`
+          : (digits.match(/\./g) ?? []).length > 1 ? digits.replace(/[.,]/g, "") : digits.replace(/,/g, "");
         const amount = Number(normalized);
-        return Number.isFinite(amount) ? amount : null;
+        return Number.isFinite(amount) ? { display: token.trim(), amount } : null;
       }
+      function parseCampaignRevenue(value: string | null | undefined): number | null { const money = parseCampaignMoney(value); return money ? money.amount : null; }
       function campaignChannel(labels: ReadonlyArray<string | null | undefined>): "Email" | "SMS" | null {
         const channels = new Set(labels.map((label) => (label ?? "").replace(/\s+/g, " ").trim()).filter(Boolean)
           .flatMap((label) => [...(/\b(?:sms|mms)|\btext[\s_-]?message/i.test(label) ? ["SMS" as const] : []), ...(/\be-?mail|\benvelope/i.test(label) ? ["Email" as const] : [])]));
@@ -235,14 +258,26 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
       function rowFingerprint(row: CampaignRow): string { return `${row.name}\u0000${row.type}\u0000${row.status}\u0000${row.sendDate}\u0000${row.placedOrderValue}`; }
       // Chrome runs no animation frames in a hidden or background tab; a frame wait must never hang there.
       function nextFrames(): Promise<void> { return new Promise((resolve) => { const fallback = window.setTimeout(resolve, 150); requestAnimationFrame(() => requestAnimationFrame(() => { window.clearTimeout(fallback); resolve(); })); }); }
-      function campaignSendDay(value: string | null, timeZone: string): string | null {
+      function placeYearlessSendDay(value: string | null | undefined, period: Pick<ReportPeriod, "startDate" | "endDate">): { outcome: "placed"; day: string } | { outcome: "outside-period" | "ambiguous" | "not-yearless" } {
+        const dayText = (value ?? "").replace(/\s+/g, " ").trim();
+        const monthNames = "jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec";
+        const found = dayText.match(new RegExp(`^(?:[a-z]+,?\\s+)?(${monthNames})[a-z]*\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b(?!,?\\s*\\d{4})`, "i"));
+        if (!found || /\b\d{4}\b/.test(dayText)) return { outcome: "not-yearless" };
+        const month = monthNames.split("|").indexOf(found[1]!.toLowerCase()) + 1; const dayOfMonth = Number(found[2]);
+        const years: number[] = [];
+        for (let year = Number(period.startDate.slice(0, 4)); year <= Number(period.endDate.slice(0, 4)); year += 1) years.push(year);
+        const inside = years.map((year) => { const date = new Date(Date.UTC(year, month - 1, dayOfMonth)); return date.getUTCMonth() === month - 1 && date.getUTCDate() === dayOfMonth ? date.toISOString().slice(0, 10) : null; })
+          .filter((day): day is string => day !== null && day >= period.startDate && day <= period.endDate);
+        return inside.length === 1 ? { outcome: "placed", day: inside[0]! } : inside.length > 1 ? { outcome: "ambiguous" } : { outcome: "outside-period" };
+      }
+      function campaignSendDay(value: string | null, timeZone: string, period?: Pick<ReportPeriod, "startDate" | "endDate">): string | null {
         const text = (value ?? "").replace(/\s+/g, " ").trim();
         if (!text) return null;
         const calendarDay = (year: number, month: number, day: number): string | null => {
           const date = new Date(Date.UTC(year, month - 1, day));
           return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day ? date.toISOString().slice(0, 10) : null;
         };
-        if (/\dZ\b|\b(?:UTC|GMT|[ECMP][SD]T)\b|[+-]\d{2}:?\d{2}$/.test(text)) {
+        if (/\b\d{4}\b/.test(text) && /\dZ\b|\b(?:UTC|GMT|[ECMP][SD]T)\b|[+-]\d{2}:?\d{2}$/.test(text)) {
           const instant = Date.parse(text);
           if (!Number.isFinite(instant)) return null;
           try {
@@ -258,10 +293,12 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
         const dayFirst = text.match(new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(${months})[a-z]*\\.?,?\\s+(\\d{4})\\b`, "i"));
         const named = monthFirst ? { month: monthFirst[1]!, day: monthFirst[2]!, year: monthFirst[3]! } : dayFirst ? { month: dayFirst[2]!, day: dayFirst[1]!, year: dayFirst[3]! } : null;
         if (named) return calendarDay(Number(named.year), months.split("|").indexOf(named.month.toLowerCase()) + 1, Number(named.day));
+        // Year-less dates: placed only by the report period (see placeYearlessSendDay).
+        if (period) { const placed = placeYearlessSendDay(text, period); if (placed.outcome === "placed") return placed.day; }
         const numeric = text.match(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/);
         return numeric ? calendarDay(Number(numeric[3]), Number(numeric[1]), Number(numeric[2])) : null;
       }
-      function isDateInRange(value: string | null, period: Pick<ReportPeriod, "startDate" | "endDate">, timeZone: string): boolean { const day = campaignSendDay(value, timeZone); return day !== null && day >= period.startDate && day <= period.endDate; }
+      function isDateInRange(value: string | null, period: Pick<ReportPeriod, "startDate" | "endDate">, timeZone: string): boolean { const day = campaignSendDay(value, timeZone, period); return day !== null && day >= period.startDate && day <= period.endDate; }
       const normalize = (value: string | null | undefined) => (value ?? "").replace(/\s+/g, " ").trim();
       const key = (value: string | null | undefined) => normalize(value).toLocaleLowerCase();
       // Klaviyo renders table rows as `display: contents`; such an element has no box of its own, so it is
@@ -539,8 +576,56 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
         return named ? { raw: named, source: source === "visible-text" ? "accessible-name" : source } : null;
       };
       type ResolvedTable = NonNullable<ReturnType<typeof resolveTable>>;
-      interface CampaignRowRead { row: Element; realCampaignRow: boolean; structuralReason: string | null; campaignName: string; campaignType: string | null; rawStatus: string; statusSource: StatusSource; cells: Element[] }
-      const readCampaignRow = (row: Element, table: ResolvedTable): CampaignRowRead => {
+      type ValueSource = "visible-text" | "nested-text" | "accessible-name" | "header-column" | "campaign-cell" | "row-text" | "none";
+      interface CampaignRowRead {
+        row: Element; realCampaignRow: boolean; structuralReason: string | null; campaignName: string; campaignType: string | null; rawStatus: string; statusSource: StatusSource; cells: Element[];
+        rawPlacedOrder: string; placedOrder: { display: string; amount: number } | null; placedOrderSource: ValueSource;
+        rawSendDate: string; sendDay: string | null; sendDateSource: ValueSource; openRate: string | null; clickRate: string | null;
+      }
+      // The cell(s) under a header, by geometry — used only when the header-mapped cell holds nothing readable.
+      const cellsUnderHeader = (cells: Element[], table: ResolvedTable, matcher: RegExp) => {
+        const header = Array.from(table.table.querySelectorAll("thead th,[role=columnheader]")).filter(visible).find((node) => matcher.test(text(node)));
+        if (!header) return [];
+        const box = boxOf(header);
+        return cells.filter((cell) => { const cellBox = boxOf(cell); const center = cellBox.left + cellBox.width / 2; return center >= box.left && center <= box.right; });
+      };
+      /** The Placed Order value: the header-mapped cell's visible text, then its nested text / accessible name, then the cell under the header. */
+      const placedOrderOf = (cells: Element[], table: ResolvedTable): { raw: string; money: { display: string; amount: number } | null; source: ValueSource } => {
+        const fromCell = (cell: Element | undefined, source: ValueSource): { raw: string; money: { display: string; amount: number } | null; source: ValueSource } | null => {
+          if (!cell) return null;
+          const own = text(cell);
+          if (parseCampaignMoney(own)) return { raw: own, money: parseCampaignMoney(own), source };
+          const nested = Array.from(cell.querySelectorAll("*")).filter(visible).map(text).find((value) => parseCampaignMoney(value));
+          if (nested) return { raw: nested, money: parseCampaignMoney(nested), source: source === "visible-text" ? "nested-text" : source };
+          const named = [cell, ...Array.from(cell.querySelectorAll("[aria-label],[title]"))].map((node) => normalize(node.getAttribute("aria-label") || node.getAttribute("title"))).find((value) => parseCampaignMoney(value));
+          if (named) return { raw: named, money: parseCampaignMoney(named), source: source === "visible-text" ? "accessible-name" : source };
+          return own ? { raw: own, money: null, source } : null;
+        };
+        const mapped = fromCell(cells[table.indexes.revenue], "visible-text");
+        if (mapped?.money) return mapped;
+        const under = cellsUnderHeader(cells, table, /placed\s*order/i);
+        const geometric = under.length === 1 && under[0] !== cells[table.indexes.revenue] ? fromCell(under[0], "header-column") : null;
+        return geometric?.money ? geometric : mapped ?? { raw: "", money: null, source: "none" };
+      };
+      /**
+       * The send day: the header-mapped Send date cell, else a date in the campaign cell's subtext, else exactly one
+       * distinct date among the row's lines. Year-less dates are placed only inside the report period.
+       */
+      const sendDateOf = (cells: Element[], row: Element, table: ResolvedTable): { raw: string; day: string | null; source: ValueSource } => {
+        const parse = (value: string) => campaignSendDay(value, request.clientTimezone, request.period);
+        const dated = table.indexes.date >= 0 ? text(cells[table.indexes.date] ?? document.createElement("i")) : "";
+        if (dated && parse(dated)) return { raw: dated, day: parse(dated), source: "visible-text" };
+        // Text lines of a node: its visible leaf elements (Klaviyo's subtext blocks), plus innerText lines when Chrome provides them.
+        const linesOf = (node: Element | undefined) => node ? [...new Set([...Array.from(node.querySelectorAll("*")).filter((leaf) => leaf.children.length === 0 && visible(leaf)).map(text), ...((node as HTMLElement).innerText || "").split("\n").map(normalize)].filter(Boolean))] : [];
+        const nameCell = cells[table.indexes.name];
+        const name = nameOfCell(nameCell);
+        const inName = linesOf(nameCell).filter((line) => line !== name).find((line) => parse(line));
+        if (inName) return { raw: inName, day: parse(inName), source: "campaign-cell" };
+        const days = [...new Map(linesOf(row).filter((line) => parse(line)).map((line) => [parse(line), line] as const)).entries()];
+        if (days.length === 1) return { raw: days[0]![1], day: days[0]![0], source: "row-text" };
+        return { raw: dated, day: null, source: dated ? "visible-text" : "none" };
+      };
+      const readCampaignRow = (row: Element, table: ResolvedTable, values = true): CampaignRowRead => {
         const cells = cellNodesOf(row);
         const { indexes } = table;
         const typeCell = cells[indexes.type];
@@ -569,12 +654,29 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
             if (lines.length === 1) status = { raw: lines[0]!, source: "row-text" };
           }
         }
-        return { row, realCampaignRow: !structuralReason, structuralReason, campaignName, campaignType: channel ? channel.toLocaleLowerCase() : null, rawStatus: (status?.raw ?? "").slice(0, 40), statusSource: status?.source ?? "none", cells };
+        // Values are read only when asked: the Status handshake polls rows every 300 ms and needs identity + status only.
+        const placed = structuralReason || !values ? { raw: "", money: null, source: "none" as const } : placedOrderOf(cells, table);
+        const sent = structuralReason || !values ? { raw: "", day: null, source: "none" as const } : sendDateOf(cells, row, table);
+        return { row, realCampaignRow: !structuralReason, structuralReason, campaignName, campaignType: channel ? channel.toLocaleLowerCase() : null, rawStatus: (status?.raw ?? "").slice(0, 40), statusSource: status?.source ?? "none", cells,
+          rawPlacedOrder: placed.raw.slice(0, 80), placedOrder: placed.money, placedOrderSource: placed.source, rawSendDate: sent.raw.slice(0, 80), sendDay: sent.day, sendDateSource: sent.source,
+          openRate: indexes.open >= 0 && cells[indexes.open] ? text(cells[indexes.open]!) : null, clickRate: indexes.click >= 0 && cells[indexes.click] ? text(cells[indexes.click]!) : null };
       };
       /** Every rendered row, read once from the live table (re-queried by the caller: no element is reused across reads). */
-      const readTableRows = (table: ResolvedTable) => renderedRows(table.table).map((row) => readCampaignRow(row, table));
-      const campaignRowsOf = (table: ResolvedTable) => readTableRows(table).filter((read) => read.realCampaignRow);
-      const rowDiagnostic = (read: CampaignRowRead) => ({ campaignName: read.campaignName.slice(0, 60), campaignType: read.campaignType, rawStatus: read.rawStatus, statusSource: read.statusSource, normalizedStatus: classifyCampaignStatus(read.rawStatus), realCampaignRow: read.realCampaignRow, structuralReason: read.structuralReason, cellCount: read.cells.length, rowText: text(read.row).slice(0, 120) });
+      const readTableRows = (table: ResolvedTable, values = true) => renderedRows(table.table).map((row) => readCampaignRow(row, table, values));
+      const campaignRowsOf = (table: ResolvedTable, values = true) => readTableRows(table, values).filter((read) => read.realCampaignRow);
+      /**
+       * Why a real campaign row does or does not qualify for Top Campaigns (Sent, a Placed Order value, sent inside the
+       * report period). The business rule is unchanged; every rejection is now named per row.
+       */
+      type RejectionReason = "status-not-sent" | "no-placed-order-value" | "placed-order-unparsed" | "send-date-unavailable" | "send-date-unparsed" | "send-date-outside-period" | "send-date-ambiguous";
+      const rejectionOf = (read: CampaignRowRead): RejectionReason | null => classifyCampaignStatus(read.rawStatus) !== "SENT" ? "status-not-sent"
+        : !read.placedOrder ? (read.rawPlacedOrder && !/^(?:—|–|-(?!\d)|n\/?a\b|null\b)/i.test(read.rawPlacedOrder) ? "placed-order-unparsed" : "no-placed-order-value")
+        : read.sendDay === null ? (!read.rawSendDate ? "send-date-unavailable" : (() => { const placed = placeYearlessSendDay(read.rawSendDate, request.period); return placed.outcome === "ambiguous" ? "send-date-ambiguous" : placed.outcome === "outside-period" ? "send-date-outside-period" : "send-date-unparsed"; })())
+        : read.sendDay < request.period.startDate || read.sendDay > request.period.endDate ? "send-date-outside-period" : null;
+      const rowDiagnostic = (read: CampaignRowRead) => { const rejectionReason = read.realCampaignRow ? rejectionOf(read) : null; return { campaignName: read.campaignName.slice(0, 60), campaignType: read.campaignType, rawStatus: read.rawStatus, statusSource: read.statusSource, normalizedStatus: classifyCampaignStatus(read.rawStatus),
+        rawPlacedOrder: read.rawPlacedOrder, parsedPlacedOrder: read.placedOrder ? read.placedOrder.amount : null, placedOrderDisplay: read.placedOrder ? read.placedOrder.display : null, placedOrderSource: read.placedOrderSource,
+        rawSendDate: read.rawSendDate, parsedSendDay: read.sendDay, sendDateSource: read.sendDateSource, qualifying: read.realCampaignRow && rejectionReason === null, rejectionReason,
+        realCampaignRow: read.realCampaignRow, structuralReason: read.structuralReason, cellCount: read.cells.length, rowText: text(read.row).slice(0, 120) }; };
       // Status filter: Klaviyo's own Status filter is set to Sent only, so Canceled/Draft/Scheduled campaigns are
       // removed from the table itself — never merely skipped while they stay visible between ranked rows. Nothing
       // about the menu's markup is assumed: the chip is found by its visible text or accessible name, a menu counts
@@ -582,7 +684,7 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
       // re-rendered rows must prove Sent-only. Every step is recorded so a failure says exactly where it stopped.
       const STATUS_NAMES = /^(?:sent|draft|scheduled|cancell?ed|sending|paused|adding recipients|smart sending|preparing to send)$/i;
       const outsideTable = (node: Element) => !node.closest("table,thead,tbody,[role=grid],[role=table],[role=row],[role=columnheader],[role=gridcell],[role=cell]");
-      const statuses = () => { const table = resolveTable(); return table ? campaignRowsOf(table).map((read) => read.rawStatus) : []; };
+      const statuses = () => { const table = resolveTable(); return table ? campaignRowsOf(table, false).map((read) => read.rawStatus) : []; };
       // Rows are Sent-only when every Status cell classifies as SENT ("Sent" for Email, "N of N sent" for SMS).
       const isSentStatus = (value: string) => classifyCampaignStatus(value) === "SENT";
       const onlySent = () => { const values = statuses(); return values.length > 0 && values.every(isSentStatus); };
@@ -656,7 +758,7 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
       readinessSnapshot = () => {
         const chip = statusControl(); const table = resolveTable();
         const evidence = rowStatusEvidence();
-        return { ...periodSnapshot(), observedStatus: chip ? text(chip).slice(0, 60) : null, observedStatusFilter: chip ? text(chip).slice(0, 60) : null, tableReady: Boolean(table && renderedRows(table.table).length), tableStable: (statusFilter.tableStable as boolean | undefined) ?? null, rowCount: table ? campaignRowsOf(table).length : 0, renderedRowCount: table ? renderedRows(table.table).length : 0,
+        return { ...periodSnapshot(), observedStatus: chip ? text(chip).slice(0, 60) : null, observedStatusFilter: chip ? text(chip).slice(0, 60) : null, tableReady: Boolean(table && renderedRows(table.table).length), tableStable: (statusFilter.tableStable as boolean | undefined) ?? null, rowCount: table ? campaignRowsOf(table, false).length : 0, renderedRowCount: table ? renderedRows(table.table).length : 0,
           filterApplyAttempts: applications.length, settleDurationMs: (statusFilter.settleDurationMs as number | undefined) ?? null, rowStatuses: [...new Set(statuses())].slice(0, 6), rowStatusEvidence: evidence.representative, rejectedRows: evidence.rejectedRows, structuralRowCount: evidence.structuralRowCount, rowDiagnostics: evidence.rowDiagnostics };
       };
       const SETTLE_QUIET_MS = 2_000; const MAX_STATUS_APPLICATIONS = 3; const NO_DATA_QUIET_MS = 8_000; const CHIP_MISSING_MAX_MS = 8_000;
@@ -835,7 +937,7 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
       // Sort proof is the rendered Placed Order values themselves, read in table order: Klaviyo's sort arrow and
       // aria-sort have both disagreed with the rendered order in live runs (65304473, 92cc9fbc).
       let rankingMethod: CampaignsEvidence["rankingMethod"] = "complete-result-set";
-      const columnValues = () => { const table = resolveTable(); return table ? renderedRows(table.table).map((row) => parseCampaignRevenue(cellsOf(row)[table.indexes.revenue])).filter((value): value is number => value !== null) : []; };
+      const columnValues = () => { const table = resolveTable(); return table ? campaignRowsOf(table).map((read) => read.placedOrder ? read.placedOrder.amount : null).filter((value): value is number => value !== null) : []; };
       const ariaSortOf = () => { const header = resolveTable()?.placedOrderHeader; if (!header) return null; const marked = header.closest("[aria-sort]") ?? header.querySelector("[aria-sort]"); return (marked?.getAttribute("aria-sort") ?? (/\bdescending\b/i.test(label(header)) ? "descending" : /\bascending\b/i.test(label(header)) ? "ascending" : null)); };
       const ordered = (values: number[], direction: 1 | -1) => values.every((value, index) => index === 0 || direction * (value - values[index - 1]!) <= 0);
       const valuesBefore = columnValues();
@@ -866,18 +968,16 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
         const table = resolveTable();
         if (!table) return null;
         const rowElements = renderedRows(table.table);
-        const { indexes } = table;
-        // Only real campaign rows (campaign identity) are parsed; their status comes from the shared semantic reader.
+        // ONE parsed row per real campaign row (the shared reader): status, Placed Order, send day and rates all come
+        // from it, so readiness, ranking, evidence and the crop check can never disagree about a row.
         // domOrder stays the row's index among ALL rendered rows, so a ranked row maps back to its element.
-        const parsedRows: CampaignRow[] = rowElements.flatMap((row, domOrder) => {
-          const read = readCampaignRow(row, table);
-          if (!read.realCampaignRow) return [];
-          const cells = read.cells.map(text);
-          return [{ name: read.campaignName, status: read.rawStatus, type: read.campaignType === "sms" ? "SMS" : read.campaignType === "email" ? "Email" : null, sendDate: indexes.date >= 0 ? cells[indexes.date] ?? null : null, openRate: indexes.open >= 0 ? cells[indexes.open] ?? null : null, clickRate: indexes.click >= 0 ? cells[indexes.click] ?? null : null, placedOrderValue: parseCampaignRevenue(cells[indexes.revenue]), domOrder }];
-        });
-        const visibleEligible = parsedRows.filter((row) => isSentStatus(row.status) && row.placedOrderValue !== null && isDateInRange(row.sendDate, request.period, request.clientTimezone));
+        const reads = rowElements.map((row, domOrder) => ({ read: readCampaignRow(row, table), domOrder })).filter(({ read }) => read.realCampaignRow);
+        const parsedRows: CampaignRow[] = reads.map(({ read, domOrder }) => ({ name: read.campaignName, status: read.rawStatus, type: read.campaignType === "sms" ? "SMS" : read.campaignType === "email" ? "Email" : null, sendDate: read.rawSendDate || null, openRate: read.openRate, clickRate: read.clickRate, placedOrderValue: read.placedOrder ? read.placedOrder.amount : null, domOrder }));
+        const visibleEligible = parsedRows.filter((_row, index) => rejectionOf(reads[index]!.read) === null);
         const ranked = rankEligibleCampaigns(visibleEligible, request.desiredCount);
-        return { table, rowElements, visibleEligible, ranked, fingerprint: JSON.stringify([visibleEligible.length, ranked.map(rowFingerprint)]) };
+        const rankingRows = reads.slice(0, 25).map(({ read }) => rowDiagnostic(read));
+        const displayOf = new Map(reads.map(({ read, domOrder }) => [domOrder, read.placedOrder ? read.placedOrder.display : null] as const));
+        return { table, rowElements, visibleEligible, ranked, rankingRows, displayOf, fingerprint: JSON.stringify([visibleEligible.length, ranked.map(rowFingerprint)]) };
       };
       // Without Klaviyo's sort, every row must be loaded: scroll to the last row until the count stops growing
       // (Klaviyo may load more rows on scroll), then restore the original scroll positions exactly.
@@ -925,7 +1025,18 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
       const morePages = enabledNext.length > 0 || pageNumbers.some((value) => value > 1) || countShowsMore;
       if (morePages && !(rankingMethod === "klaviyo-native-sort" && visibleEligible.length >= request.desiredCount)) return failure("TOP_CAMPAIGNS_INCOMPLETE_RESULT_SET", "The Campaigns result set has additional pages and no proven complete Top Campaigns result set.", { pagination, sort: sortDiagnostics, completeness });
       const initial = reading.ranked;
-      if (!initial.length) return failure("TOP_CAMPAIGNS_NO_DATA", "No Sent campaigns with a visible Placed Order value were found for the selected report month.");
+      if (!initial.length) {
+        // NO_DATA only when every real row is genuinely not Sent or shows no Placed Order value. Visible rows that
+        // could not be read (unparsed value, missing/unparsed/out-of-period send date) are a typed, retryable read
+        // failure naming each row — never "no data".
+        const rankingRows = reading.rankingRows;
+        const reasons = rankingRows.reduce<Record<string, number>>((counts, row) => { const reason = row.rejectionReason ?? "qualifying"; counts[reason] = (counts[reason] ?? 0) + 1; return counts; }, {});
+        const summary = Object.entries(reasons).map(([reason, count]) => `${reason} ×${count}`).join(", ") || "no campaign rows";
+        const genuine = rankingRows.every((row) => row.rejectionReason === "status-not-sent" || row.rejectionReason === "no-placed-order-value");
+        failureReason = genuine ? "NO_QUALIFYING_CAMPAIGNS" : "ROWS_UNREADABLE";
+        if (genuine) return failure("TOP_CAMPAIGNS_NO_DATA", `No Sent campaigns with a visible Placed Order value were found for the selected report period (${rankingRows.length} campaign rows: ${summary}).`, { rankingRows, sort: sortDiagnostics });
+        return failure("TOP_CAMPAIGNS_ROWS_UNREADABLE", `${rankingRows.length} visible campaign rows were read, but none could be ranked (${summary}): ${rankingRows.slice(0, 4).map((row) => `${row.campaignName || "(no name)"} → ${row.rejectionReason} (Placed Order "${row.rawPlacedOrder}", send date "${row.rawSendDate}")`).join("; ")}.`, { rankingRows, sort: sortDiagnostics });
+      }
       const targetRows = rowElements.filter((_row, index) => initial.some((candidate) => candidate.domOrder === index));
       if (targetRows.length !== initial.length) return failure("TOP_CAMPAIGNS_ROWS_NOT_VISIBLE", "The ranked Campaigns rows could not all be represented in a real Klaviyo table view.");
       const rects = targetRows.map(boxOf); const tableRect = selected.table.getBoundingClientRect();
@@ -938,7 +1049,7 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
       const shownRows = shownReads.map((read) => read.row);
       const nonSent = shownReads.filter((read) => !isSentStatus(read.rawStatus));
       if (nonSent.length) return failure("TOP_CAMPAIGNS_NON_SENT_ROW_IN_VIEW", "A campaign that is not Sent would be visible in the Top Campaigns crop.", { statuses: nonSent.map((read) => read.rawStatus).slice(0, 5), rows: nonSent.slice(0, 5).map(rowDiagnostic), statusFilter });
-      const shownValues = shownRows.map((row) => parseCampaignRevenue(cellsOf(row)[selected.indexes.revenue]) ?? Number.NaN);
+      const shownValues = shownReads.map((read) => read.placedOrder ? read.placedOrder.amount : Number.NaN);
       const shownDescending = shownValues.every((value, index) => Number.isFinite(value) && (index === 0 || value <= shownValues[index - 1]!));
       if (!shownDescending || shownRows.length !== targetRows.length || shownRows.some((row, index) => row !== targetRows[index])) return failure("TOP_CAMPAIGNS_SORT_UNPROVEN", "The top-ranked Sent campaigns are not the first rows Klaviyo renders, so a contiguous crop would show other campaigns.", { sort: sortDiagnostics });
       // Final handshake, immediately before the crop is measured: month, Status = Sent and the account are re-read from
@@ -953,7 +1064,7 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
       if (!(bottom > top) || tableRect.width < 20) return failure("TARGET_LAYOUT_NOT_STABLE", "The Campaigns table crop bounds were invalid.");
       // The visible-tab capture holds only the viewport: every selected row (and the filter controls) must lie inside it.
       if (top < 0 || bottom > window.innerHeight) return failure("TOP_CAMPAIGNS_ROWS_NOT_VISIBLE", `All ${initial.length} ranked Campaigns rows and their filters must be fully visible before the capture.`, { top: Math.round(top), bottom: Math.round(bottom), viewportHeight: window.innerHeight });
-      return { ok: true, sourceUrl: `${location.origin}${location.pathname}`, observedPeriod: { ...request.period }, evidence: { accountIdentity, clientTimezone: request.clientTimezone, visibleMetricLabel, rankingMethod, eligibleRowCount: visibleEligible.length, includedRowCount: initial.length, rows: initial.map(({ domOrder: _domOrder, placedOrderValue, ...row }) => ({ ...row, status: "Sent", sendDate: campaignSendDay(row.sendDate, request.clientTimezone), placedOrderValue: placedOrderValue! })) }, targetRect: { x: tableRect.left, y: top, width: tableRect.width, height: bottom - top, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, availableRowCount: visibleEligible.length, includedRowCount: initial.length, periodProof: { ...periodProof }, ranking: { sort: sortDiagnostics, completeness, pagination, readiness: (() => { try { return { ...readinessSnapshot(), finalFailureReason: null }; } catch { return null; } })() } } };
+      return { ok: true, sourceUrl: `${location.origin}${location.pathname}`, observedPeriod: { ...request.period }, evidence: { accountIdentity, clientTimezone: request.clientTimezone, visibleMetricLabel, rankingMethod, eligibleRowCount: visibleEligible.length, includedRowCount: initial.length, rows: initial.map(({ domOrder: _domOrder, placedOrderValue, ...row }) => ({ ...row, status: "Sent", sendDate: campaignSendDay(row.sendDate, request.clientTimezone, request.period), placedOrderValue: placedOrderValue! })) }, targetRect: { x: tableRect.left, y: top, width: tableRect.width, height: bottom - top, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, availableRowCount: visibleEligible.length, includedRowCount: initial.length, periodProof: { ...periodProof }, ranking: { sort: sortDiagnostics, completeness, pagination, rankingRows: reading.rankingRows, placedOrderDisplay: initial.map((row) => reading!.displayOf.get(row.domOrder) ?? null), readiness: (() => { try { return { ...readinessSnapshot(), finalFailureReason: null }; } catch { return null; } })() } } };
     })();
     return JSON.parse(JSON.stringify(result)) as CampaignsAdapterResult;
   } catch (error) {
@@ -971,14 +1082,32 @@ function nextFrames(): Promise<void> { return new Promise((resolve) => { const f
  * day is resolved in the client timezone. Browser/machine timezone and the UTC
  * day are never used. Numeric dates follow Klaviyo's US MM/DD/YYYY format.
  */
-export function campaignSendDay(value: string | null, timeZone: string): string | null {
+/**
+ * A year-less Klaviyo send date ("Dec 11, 9:00 AM") is placed ONLY by the report period: the candidate years are the
+ * period's own years (never today's, the browser's or the server's), and the date is accepted only when exactly one
+ * candidate puts it inside periodStart..periodEnd. No fit → "outside-period"; more than one → "ambiguous"; both are
+ * rejected (ROWS_UNREADABLE upstream), never guessed into range. Cross-year weeks resolve per date (Dec 30 → 2026, Jan 2 → 2027).
+ */
+export function placeYearlessSendDay(value: string | null | undefined, period: Pick<ReportPeriod, "startDate" | "endDate">): { outcome: "placed"; day: string } | { outcome: "outside-period" | "ambiguous" | "not-yearless" } {
+  const dayText = (value ?? "").replace(/\s+/g, " ").trim();
+  const monthNames = "jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec";
+  const found = dayText.match(new RegExp(`^(?:[a-z]+,?\\s+)?(${monthNames})[a-z]*\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b(?!,?\\s*\\d{4})`, "i"));
+  if (!found || /\b\d{4}\b/.test(dayText)) return { outcome: "not-yearless" };
+  const month = monthNames.split("|").indexOf(found[1]!.toLowerCase()) + 1; const dayOfMonth = Number(found[2]);
+  const years: number[] = [];
+  for (let year = Number(period.startDate.slice(0, 4)); year <= Number(period.endDate.slice(0, 4)); year += 1) years.push(year);
+  const inside = years.map((year) => { const date = new Date(Date.UTC(year, month - 1, dayOfMonth)); return date.getUTCMonth() === month - 1 && date.getUTCDate() === dayOfMonth ? date.toISOString().slice(0, 10) : null; })
+    .filter((day): day is string => day !== null && day >= period.startDate && day <= period.endDate);
+  return inside.length === 1 ? { outcome: "placed", day: inside[0]! } : inside.length > 1 ? { outcome: "ambiguous" } : { outcome: "outside-period" };
+}
+export function campaignSendDay(value: string | null, timeZone: string, period?: Pick<ReportPeriod, "startDate" | "endDate">): string | null {
   const text = (value ?? "").replace(/\s+/g, " ").trim();
   if (!text) return null;
   const calendarDay = (year: number, month: number, day: number): string | null => {
     const date = new Date(Date.UTC(year, month - 1, day));
     return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day ? date.toISOString().slice(0, 10) : null;
   };
-  if (/\dZ\b|\b(?:UTC|GMT|[ECMP][SD]T)\b|[+-]\d{2}:?\d{2}$/.test(text)) {
+  if (/\b\d{4}\b/.test(text) && /\dZ\b|\b(?:UTC|GMT|[ECMP][SD]T)\b|[+-]\d{2}:?\d{2}$/.test(text)) {
     const instant = Date.parse(text);
     if (!Number.isFinite(instant)) return null;
     try {
@@ -994,7 +1123,9 @@ export function campaignSendDay(value: string | null, timeZone: string): string 
   const dayFirst = text.match(new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(${months})[a-z]*\\.?,?\\s+(\\d{4})\\b`, "i"));
   const named = monthFirst ? { month: monthFirst[1]!, day: monthFirst[2]!, year: monthFirst[3]! } : dayFirst ? { month: dayFirst[2]!, day: dayFirst[1]!, year: dayFirst[3]! } : null;
   if (named) return calendarDay(Number(named.year), months.split("|").indexOf(named.month.toLowerCase()) + 1, Number(named.day));
+  // Year-less dates: placed only by the report period (see placeYearlessSendDay).
+  if (period) { const placed = placeYearlessSendDay(text, period); if (placed.outcome === "placed") return placed.day; }
   const numeric = text.match(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/);
   return numeric ? calendarDay(Number(numeric[3]), Number(numeric[1]), Number(numeric[2])) : null;
 }
-export function isDateInRange(value: string | null, period: Pick<ReportPeriod, "startDate" | "endDate">, timeZone: string): boolean { const day = campaignSendDay(value, timeZone); return day !== null && day >= period.startDate && day <= period.endDate; }
+export function isDateInRange(value: string | null, period: Pick<ReportPeriod, "startDate" | "endDate">, timeZone: string): boolean { const day = campaignSendDay(value, timeZone, period); return day !== null && day >= period.startDate && day <= period.endDate; }

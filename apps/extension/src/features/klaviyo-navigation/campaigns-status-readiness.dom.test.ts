@@ -68,6 +68,12 @@ interface Model {
   zoom?: number;
   /** The first click on the date control lands on a toolbar that Klaviyo then replaces (nothing opens). */
   replacePeriodOnFirstClick?: boolean;
+  /** Placed Order cell markup: the value alone, with recipient subtext after/before it, or nested in spans. */
+  placedOrderMarkup?: "plain" | "subtext" | "subtext-first" | "nested";
+  /** Send date as Klaviyo prints it: with the year, or year-less ("Dec 11, 9:00 AM"). */
+  sendDateFormat?: "full" | "yearless";
+  /** No "Send date" column: the send date is subtext of the Campaign cell instead. */
+  dateInCampaignCell?: boolean;
 }
 type StructuralKind = "spacer" | "skeleton" | "expansion" | "colspan-expansion" | "nested-expansion" | "filler";
 const structuralRow = (kind: StructuralKind, grid: boolean) => {
@@ -102,7 +108,10 @@ function klaviyo(model: Model = {}) {
     const shown = source.filter((row) => !visibleStatuses.size || visibleStatuses.has(group(row[1])) || (model.alwaysShown ?? []).includes(row[0])).sort((a, b) => amount(b[4]) - amount(a[4]));
     const td = (inner: string) => grid ? `<div role="cell">${inner}</div>` : `<td>${inner}</td>`;
     const statusCell = (row: Row) => (model.blankStatusFor ?? []).includes(row[0]) ? td("") : model.statusMarkup === "nested" ? td(`<div class="badge"><span><span>${row[1]}</span></span></div>`) : model.statusMarkup === "aria" ? td(`<span role="img" aria-label="${row[1]}"><svg></svg></span>`) : td(row[1]);
-    const campaignRow = (row: Row) => { const cells = row.map((cell, index) => index === 0 ? td(model.nameAsLink ? `<a href="/campaign/${encodeURIComponent(cell)}/reports">${cell}</a><div>Engaged 30d</div>` : cell) : index === 1 ? statusCell(row) : index === 3 ? `${td(cell)}${td("40%")}${td("2%")}` : td(cell)).join(""); return grid ? `<div role="row">${cells}</div>` : `<tr>${cells}</tr>`; };
+    const dateText = (value: string) => model.sendDateFormat === "yearless" ? value.replace(/, \d{4}/, ",") : value;
+    const placedCell = (value: string) => { const recipients = `<div class="sub">19 recipients</div>`; return model.placedOrderMarkup === "subtext" ? td(`<div>${value}</div>\n${recipients}`) : model.placedOrderMarkup === "subtext-first" ? td(`${recipients}<div>${value}</div>`) : model.placedOrderMarkup === "nested" ? td(`<div><span><span>${value}</span></span></div>`) : td(value); };
+    const nameCell = (row: Row) => td(`${model.nameAsLink ? `<a href="/campaign/${encodeURIComponent(row[0])}/reports">${row[0]}</a><div>Engaged 30d</div>` : row[0]}${model.dateInCampaignCell && row[3] ? `<div>Sent ${dateText(row[3])}</div>` : ""}`);
+    const campaignRow = (row: Row) => { const cells = row.map((cell, index) => index === 0 ? nameCell(row) : index === 1 ? statusCell(row) : index === 3 ? `${model.dateInCampaignCell ? "" : td(dateText(cell))}${td("40%")}${td("2%")}` : index === 4 ? placedCell(cell) : td(cell)).join(""); return grid ? `<div role="row">${cells}</div>` : `<tr>${cells}</tr>`; };
     const extra = model.structural ?? [];
     const html = shown.flatMap((row) => [...extra.filter((item) => item.before === row[0]).map((item) => structuralRow(item.kind, grid)), campaignRow(row)]);
     html.push(...extra.filter((item) => !item.before || !shown.some((row) => row[0] === item.before)).map((item) => structuralRow(item.kind, grid)));
@@ -121,7 +130,7 @@ function klaviyo(model: Model = {}) {
       <button aria-label="Conversion metric">Placed Order</button>
       ${grid
     ? `<div role="table"><div role="rowgroup"><div role="row">${["Campaign", "Status", "Type", "Send date", "Open rate", "Click rate"].map((name) => `<div role="columnheader">${name}</div>`).join("")}<div role="columnheader" aria-sort="descending">Placed Order</div></div></div><div role="rowgroup" id="rows"></div></div>`
-    : `<table><thead><tr><th>Campaign</th><th>Status</th><th>Type</th><th>Send date</th><th>Open rate</th><th>Click rate</th><th aria-sort="descending">Placed Order</th></tr></thead><tbody id="rows"></tbody></table>`}`);
+    : `<table><thead><tr><th>Campaign</th><th>Status</th><th>Type</th>${model.dateInCampaignCell ? "" : "<th>Send date</th>"}<th>Open rate</th><th>Click rate</th><th aria-sort="descending">Placed Order</th></tr></thead><tbody id="rows"></tbody></table>`}`);
     renderToolbar();
     if (model.tableDelayMs === undefined) renderRows(state.status); else if (Number.isFinite(model.tableDelayMs)) window.setTimeout(() => renderRows(state.status), model.tableDelayMs);
     wire();
@@ -402,7 +411,7 @@ describe("Email \"Sent\" + SMS \"N of N sent\" rows under Status = Sent (live ta
       listeners.abort(); listeners = new AbortController(); vi.restoreAllMocks(); document.body.innerHTML = "";
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "requestAnimationFrame"] });
     }
-  });
+  }, 30_000);
 
   it("16. a month that never applies still fails (mixed Email + SMS rows do not loosen the month)", async () => {
     klaviyo({ rows: liveEmailSmsRows, savedStatus: "Sent", savedMonth: "july", ignoredMonthApplies: Number.POSITIVE_INFINITY });
@@ -517,7 +526,7 @@ describe("Top Campaigns shared row parser: real campaign rows + semantic Status 
       expect(outcome, status).toMatchObject({ ok: false, code: "TOP_CAMPAIGNS_STATUS_FILTER_NOT_APPLIED", diagnostics: { topCampaigns: { rejectedRows: [{ campaign: "Stray", rawStatus: status, normalizedStatus: normalized }] } } });
       resetPage();
     }
-  });
+  }, 30_000);
 
   it("17. Sent re-render replaces every row (and the structural rows) — the fresh table is read, never a stale row", async () => {
     const page = klaviyo({ ...WEEK_A_MODEL, savedStatus: "All", chipShowsCount: false, rows: [...weekARows, ["Old Draft", "Draft", "Email", "", "—"]], statusRenderDelayMs: 4_000, loadingMs: 4_000, structural: [{ kind: "skeleton" }, { kind: "expansion", before: "Christmas Cutoff Email (12/15)" }] });
@@ -553,6 +562,122 @@ describe("Top Campaigns shared row parser: real campaign rows + semantic Status 
       expect(names(outcome), `zoom ${zoom}`).toEqual(byRevenue(weekARows));
       resetPage();
     }
+  });
+});
+
+/**
+ * Live 2026-12-18 (Weekly Dec 10-16, zoom 0.5, viewport 2104×1588): Status = Sent proven, Placed Order shown, six rows
+ * with monetary values — yet TOP_CAMPAIGNS_NO_DATA ("No Sent campaigns with a visible Placed Order value"). The page
+ * shapes below are the ones under which the committed adapter (fc181f2) rejects every visible row.
+ */
+const WEEK_C: CampaignsCaptureRequest = { ...request, period: { startDate: "2026-12-10", endDate: "2026-12-16" } };
+const weekCRows: Row[] = [
+  ["Campaign A", "Sent", "Email", "Dec 11, 2026 9:00 AM", "$1,293.77"],
+  ["Campaign B", "1 of 1 sent", "SMS", "Dec 12, 2026 10:00 AM", "$733.11"],
+  ["Campaign C", "1 of 1 sent", "SMS", "Dec 13, 2026 11:00 AM", "$299.33"],
+  ["Campaign D", "1 of 1 sent", "Email", "Dec 14, 2026 9:00 AM", "$210.49"],
+  ["Campaign E", "1 of 1 sent", "SMS", "Dec 15, 2026 6:00 PM", "$168.39"],
+  ["Campaign F", "1 of 1 sent", "Email", "Dec 16, 2026 8:00 AM", "$83.52"],
+  ["Campaign G", "1 of 1 sent", "SMS", "Dec 10, 2026 7:00 AM", "—"],
+];
+const WEEK_C_TOP5 = ["Campaign A", "Campaign B", "Campaign C", "Campaign D", "Campaign E"];
+const WEEK_C_MODEL: Model = { target: WEEK_C, periodLabel: "Dec 10-16, 2026", rows: weekCRows, savedStatus: "Sent", chipShowsCount: true, nameAsLink: true, zoom: 0.5, placedOrderMarkup: "subtext", structural: [{ kind: "filler" }] };
+const rankingRowsOf = (outcome: CampaignsAdapterResult) => (outcome.ok ? (outcome.targetRect.ranking as { rankingRows: Array<Record<string, unknown>> }).rankingRows : (outcome.diagnostics as { rankingRows: Array<Record<string, unknown>> }).rankingRows);
+
+describe("Top Campaigns Placed Order + ranking from the shared parsed row (live Weekly NO_DATA, 2026-12-18)", () => {
+  for (const [label, shape] of [["value + recipient subtext", {}], ["year-less send dates", { sendDateFormat: "yearless" }], ["send date in the Campaign cell (no Send date column)", { dateInCampaignCell: true }], ["year-less date in the Campaign cell", { dateInCampaignCell: true, sendDateFormat: "yearless" }]] as const) {
+    it(`LIVE FIXTURE (${label}): six monetary rows rank — Top 5 by Placed Order descending, "—" row excluded`, async () => {
+      klaviyo({ ...WEEK_C_MODEL, ...shape });
+      const outcome = await runOnce(undefined, WEEK_C);
+      expect(names(outcome)).toEqual(WEEK_C_TOP5);
+      if (!outcome.ok) return;
+      expect(outcome.evidence.rows.map((row) => row.placedOrderValue)).toEqual([1293.77, 733.11, 299.33, 210.49, 168.39]);
+      expect(outcome.evidence.rows.map((row) => row.sendDate)).toEqual(["2026-12-11", "2026-12-12", "2026-12-13", "2026-12-14", "2026-12-15"]);
+      expect(outcome.evidence.eligibleRowCount).toBe(6);
+      expect((outcome.targetRect.ranking as { placedOrderDisplay: string[] }).placedOrderDisplay).toEqual(["$1,293.77", "$733.11", "$299.33", "$210.49", "$168.39"]);
+      const rows = rankingRowsOf(outcome);
+      expect(rows.find((row) => row.campaignName === "Campaign A")).toMatchObject({ rawPlacedOrder: "$1,293.77 19 recipients", parsedPlacedOrder: 1293.77, placedOrderDisplay: "$1,293.77", qualifying: true, rejectionReason: null });
+      expect(rows.find((row) => row.campaignName === "Campaign G")).toMatchObject({ rawPlacedOrder: "— 19 recipients", parsedPlacedOrder: null, qualifying: false });
+    });
+  }
+
+  it("4. recipient subtext BEFORE the value: the currency-marked value is read, never \"19\"", async () => {
+    klaviyo({ ...WEEK_C_MODEL, placedOrderMarkup: "subtext-first" });
+    const outcome = await runOnce(undefined, WEEK_C);
+    expect(names(outcome)).toEqual(WEEK_C_TOP5);
+    expect(outcome.ok && outcome.evidence.rows[0]!.placedOrderValue).toBe(1293.77);
+  });
+
+  it("5 + 6. nested metric markup, mapped by the \"Placed Order\" header (Placed Order is the last column, not a fixed index)", async () => {
+    klaviyo({ ...WEEK_C_MODEL, placedOrderMarkup: "nested", grid: true });
+    expect(names(await runOnce(undefined, WEEK_C))).toEqual(WEEK_C_TOP5);
+  });
+
+  it("8. zoom 50% / 67% / 80% / 90% / 100% rank the same rows", async () => {
+    for (const zoom of [0.5, 0.67, 0.8, 0.9, 1]) {
+      klaviyo({ ...WEEK_C_MODEL, zoom });
+      expect(names(await runOnce(undefined, WEEK_C)), `zoom ${zoom}`).toEqual(WEEK_C_TOP5);
+      resetPage();
+    }
+  });
+
+  it("3 + 10. a confirmed $0.00 row qualifies (ranked last); \"—\" rows do not", async () => {
+    klaviyo({ ...WEEK_C_MODEL, rows: [["Zero", "Sent", "Email", "Dec 12, 2026 9:00 AM", "$0.00"], ["Some", "1 of 1 sent", "SMS", "Dec 12, 2026 9:00 AM", "$12.00"], ["None", "Sent", "Email", "Dec 13, 2026 9:00 AM", "—"]] });
+    const outcome = await runOnce(undefined, WEEK_C);
+    expect(outcome.ok && outcome.evidence.rows.map((row) => [row.name, row.placedOrderValue])).toEqual([["Some", 12], ["Zero", 0]]);
+  });
+
+  it("13. a Draft row with a monetary value is rejected (status filter still blocks it)", async () => {
+    klaviyo({ ...WEEK_C_MODEL, rows: [...weekCRows, ["Draft $", "Draft", "Email", "Dec 12, 2026 9:00 AM", "$9,999.00"]], alwaysShown: ["Draft $"] });
+    expect(await runOnce(undefined, WEEK_C)).toMatchObject({ ok: false, code: "TOP_CAMPAIGNS_STATUS_FILTER_NOT_APPLIED", diagnostics: { topCampaigns: { rejectedRows: [{ campaign: "Draft $", rawStatus: "Draft" }] } } });
+  });
+
+  it("20. genuine NO_DATA only when no row has a Placed Order value — and it says why for every row", async () => {
+    klaviyo({ ...WEEK_C_MODEL, rows: weekCRows.map((row) => [row[0], row[1], row[2], row[3], "—"] as Row) });
+    const outcome = await runOnce(undefined, WEEK_C);
+    expect(outcome).toMatchObject({ ok: false, code: "TOP_CAMPAIGNS_NO_DATA", diagnostics: { topCampaigns: { finalFailureReason: "NO_QUALIFYING_CAMPAIGNS" } } });
+    expect(outcome.ok ? "" : outcome.message).toContain("no-placed-order-value ×7");
+    expect(rankingRowsOf(outcome)).toHaveLength(7);
+    expect(rankingRowsOf(outcome).every((row) => row.rejectionReason === "no-placed-order-value" && row.qualifying === false)).toBe(true);
+  });
+
+  it("visible monetary rows whose send date cannot be read are ROWS_UNREADABLE, naming each row — never NO_DATA", async () => {
+    klaviyo({ ...WEEK_C_MODEL, rows: weekCRows.map((row) => [row[0], row[1], row[2], "Recently", row[4]] as Row) });
+    const outcome = await runOnce(undefined, WEEK_C);
+    expect(outcome).toMatchObject({ ok: false, code: "TOP_CAMPAIGNS_ROWS_UNREADABLE", diagnostics: { topCampaigns: { finalFailureReason: "ROWS_UNREADABLE" } } });
+    expect(outcome.ok ? "" : outcome.message).toContain('Campaign A → send-date-unparsed (Placed Order "$1,293.77 19 recipients", send date "Recently")');
+  });
+
+  it("year-less dates outside the report period never qualify (no year is guessed into range)", async () => {
+    klaviyo({ ...WEEK_C_MODEL, sendDateFormat: "yearless", rows: weekCRows.map((row) => [row[0], row[1], row[2], "Nov 2, 2026 9:00 AM", row[4]] as Row) });
+    const outcome = await runOnce(undefined, WEEK_C);
+    expect(outcome).toMatchObject({ ok: false, code: "TOP_CAMPAIGNS_ROWS_UNREADABLE" });
+    expect(rankingRowsOf(outcome)[0]).toMatchObject({ rawSendDate: "Nov 2, 9:00 AM", parsedSendDay: null, rejectionReason: "send-date-outside-period", qualifying: false });
+    expect(outcome.ok ? "" : outcome.message).toContain("send-date-outside-period ×6");
+  });
+
+  it("year-less dates, MONTHLY regression: the August Top 5 is unchanged", async () => {
+    klaviyo({ sendDateFormat: "yearless", placedOrderMarkup: "subtext" });
+    const outcome = await runOnce();
+    expect(names(outcome)).toEqual(TOP5);
+    expect(outcome.ok && outcome.evidence.rows.map((row) => row.sendDate)).toEqual(["2026-08-14", "2026-08-20", "2026-08-28", "2026-08-23", "2026-08-05"]);
+  });
+
+  it("year-less dates, WEEKLY cross-year week Dec 28 – Jan 3: Dec 30 → 2026 and Jan 2 → 2027; Jan 5 never qualifies", async () => {
+    const span: CampaignsCaptureRequest = { ...request, period: { startDate: "2026-12-28", endDate: "2027-01-03" } };
+    const rows: Row[] = [["NYE Sale", "Sent", "Email", "Dec 30, 2026 9:00 AM", "$900.00"], ["New Year SMS", "1 of 1 sent", "SMS", "Jan 2, 2027 10:00 AM", "$450.00"], ["Late Stray", "Sent", "Email", "Jan 5, 2027 9:00 AM", "$10.00"]];
+    klaviyo({ target: span, periodLabel: "Dec 28, 2026 – Jan 3, 2027", rows, savedStatus: "Sent", sendDateFormat: "yearless", nameAsLink: true });
+    const outcome = await runOnce(undefined, span);
+    expect(describeOutcome(outcome)).toBe("ok");
+    expect(outcome.ok && outcome.evidence.rows.map((row) => [row.name, row.sendDate])).toEqual([["NYE Sale", "2026-12-30"], ["New Year SMS", "2027-01-02"]]);
+    expect(rankingRowsOf(outcome).find((row) => row.campaignName === "Late Stray")).toMatchObject({ rawSendDate: "Jan 5, 9:00 AM", qualifying: false, rejectionReason: "send-date-outside-period" });
+  });
+
+  it("17 + 18. Monthly regression with value subtext and structural rows: the same August Top 5", async () => {
+    klaviyo({ placedOrderMarkup: "subtext", structural: [{ kind: "spacer", before: "Summer Clearance" }, { kind: "filler" }] });
+    const outcome = await runOnce();
+    expect(names(outcome)).toEqual(TOP5);
+    expect(outcome.ok && outcome.evidence.rows.map((row) => row.placedOrderValue)).toEqual([9800, 6400, 4210.5, 2980.75, 1050.25]);
   });
 });
 

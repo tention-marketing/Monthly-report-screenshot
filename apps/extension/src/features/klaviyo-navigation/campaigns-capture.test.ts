@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { campaignChannel, campaignPeriodMatchesUrl, classifyCampaignStatus, formatCampaignDateInput, parseCampaignRevenue, prepareCampaignsCaptureDocument, rankEligibleCampaigns, TOP_CAMPAIGN_ROW_COUNT, type CampaignRow, visibleCampaignPeriodText } from "./campaigns-capture.js";
+import { describe, expect, it, vi } from "vitest";
+import { campaignSendDay, placeYearlessSendDay, parseCampaignMoney, campaignChannel, campaignPeriodMatchesUrl, classifyCampaignStatus, formatCampaignDateInput, parseCampaignRevenue, prepareCampaignsCaptureDocument, rankEligibleCampaigns, TOP_CAMPAIGN_ROW_COUNT, type CampaignRow, visibleCampaignPeriodText } from "./campaigns-capture.js";
 
 const row = (overrides: Partial<CampaignRow> = {}): CampaignRow => ({ name: "Campaign", type: "Email", status: "Sent", sendDate: "Aug 10, 2026", openRate: "42%", clickRate: "2%", placedOrderValue: 1, domOrder: 0, ...overrides });
 
@@ -103,5 +103,81 @@ describe("Klaviyo campaign Status classification (Email \"Sent\" and SMS \"N of 
     const canonical = (source: string) => source.replace(/classifyCampaignStatus\d*/g, "classifyCampaignStatus").replace(/\s+/g, "");
     expect(injected.length).toBeGreaterThan(100);
     expect(canonical(injected)).toBe(canonical(exported));
+  });
+});
+
+describe("Placed Order money parsing (parseCampaignMoney)", () => {
+  it.each([
+    ["$1,293.77", "$1,293.77", 1293.77], ["$733.11", "$733.11", 733.11], ["$83.52", "$83.52", 83.52], ["$0.00", "$0.00", 0],
+    ["$1,293.77 19 recipients", "$1,293.77", 1293.77], ["19 recipients $1,293.77", "$1,293.77", 1293.77],
+    ["$1,293.7719 recipients", "$1,293.77", 1293.77], ["$0.0019 recipients", "$0.00", 0], ["$12.0019 recipients", "$12.00", 12],
+    ["€1,234.50", "€1,234.50", 1234.5], ["1.293,77 €", "1.293,77 €", 1293.77], ["£16,600", "£16,600", 16600], ["CA$2,000.10", "CA$2,000.10", 2000.1],
+    ["USD 1,234.56", "USD 1,234.56", 1234.56], ["1,234.56 USD", "1,234.56 USD", 1234.56], ["1234.5", "1234.5", 1234.5],
+  ])("%s → %s (%d)", (raw, display, amount) => expect(parseCampaignMoney(raw)).toEqual({ display, amount }));
+  it.each(["—", "– 19 recipients", "", "n/a", "19 recipients", "4.2%"])("%s has no Placed Order value (null, never 0)", (raw) => expect(parseCampaignMoney(raw)).toBeNull());
+  it("the copy inside the injected adapter is identical to the exported money parser", () => {
+    const body = (source: string, start: number) => { let depth = 0; for (let index = source.indexOf("{", source.indexOf(")", start)); index < source.length; index += 1) { if (source[index] === "{") depth += 1; if (source[index] === "}" && --depth === 0) return source.slice(start, index + 1); } return ""; };
+    const adapter = prepareCampaignsCaptureDocument.toString();
+    const injected = body(adapter, adapter.search(/function parseCampaignMoney\d*\(/));
+    const canonical = (source: string) => source.replace(/parseCampaignMoney\d*/g, "parseCampaignMoney").replace(/\s+/g, "");
+    expect(injected.length).toBeGreaterThan(200);
+    expect(canonical(injected)).toBe(canonical(parseCampaignMoney.toString()));
+  });
+});
+
+describe("Send day placement for year-less Klaviyo dates", () => {
+  const week = { startDate: "2026-12-10", endDate: "2026-12-16" };
+  it("places a year-less date only inside the report period", () => {
+    expect(campaignSendDay("Dec 11, 9:00 AM", "America/New_York", week)).toBe("2026-12-11");
+    expect(campaignSendDay("Sent Thu, Dec 11 at 9:00 AM", "America/New_York", week)).toBeNull();
+    expect(campaignSendDay("Sent Dec 11 at 9:00 AM", "America/New_York", week)).toBe("2026-12-11");
+    expect(campaignSendDay("Nov 2, 9:00 AM", "America/New_York", week)).toBeNull();
+    expect(campaignSendDay("Dec 11, 9:00 AM", "America/New_York")).toBeNull();
+    expect(campaignSendDay("Dec 11 9:00 AM EST", "America/New_York", week)).toBe("2026-12-11");
+  });
+  it("places a year-less date across a December/January period by the period's own years", () => {
+    const span = { startDate: "2026-12-28", endDate: "2027-01-03" };
+    expect(campaignSendDay("Jan 2, 9:00 AM", "UTC", span)).toBe("2027-01-02");
+    expect(campaignSendDay("Dec 29, 9:00 AM", "UTC", span)).toBe("2026-12-29");
+  });
+  it("dates with a year are unchanged", () => expect(campaignSendDay("Dec 11, 2026 9:00 AM", "America/New_York", week)).toBe("2026-12-11"));
+});
+
+describe("Strict report-period placement of year-less send dates (owner-approved 2026-12-18)", () => {
+  const week = { startDate: "2026-12-10", endDate: "2026-12-16" };
+  const crossYear = { startDate: "2026-12-28", endDate: "2027-01-03" };
+  it("1–2. the one candidate year from the period that puts the date inside it", () => {
+    expect(placeYearlessSendDay("Dec 11, 9:00 AM", week)).toEqual({ outcome: "placed", day: "2026-12-11" });
+    expect(placeYearlessSendDay("Aug 14, 9:00 AM", { startDate: "2026-08-01", endDate: "2026-08-31" })).toEqual({ outcome: "placed", day: "2026-08-14" });
+  });
+  it('3 + 7. no candidate fits → outside-period ("Nov 2" for Dec 10–16, "Dec 17" one day after)', () => {
+    expect(placeYearlessSendDay("Nov 2, 9:00 AM", week)).toEqual({ outcome: "outside-period" });
+    expect(placeYearlessSendDay("Dec 17, 12:01 AM", week)).toEqual({ outcome: "outside-period" });
+    expect(placeYearlessSendDay("Feb 29, 9:00 AM", { startDate: "2027-02-01", endDate: "2027-02-28" })).toEqual({ outcome: "outside-period" });
+  });
+  it("4. more than one candidate fits → ambiguous", () => expect(placeYearlessSendDay("Mar 3, 9:00 AM", { startDate: "2026-01-01", endDate: "2027-12-31" })).toEqual({ outcome: "ambiguous" }));
+  it("5. never the browser/current year: the result is the same whatever today is", () => {
+    vi.useFakeTimers();
+    try {
+      for (const now of ["2031-06-01T00:00:00Z", "2019-01-01T00:00:00Z"]) {
+        vi.setSystemTime(new Date(now));
+        expect(placeYearlessSendDay("Dec 11, 9:00 AM", week)).toEqual({ outcome: "placed", day: "2026-12-11" });
+        expect(campaignSendDay("Dec 11, 9:00 AM", "America/New_York")).toBeNull();
+      }
+    } finally { vi.useRealTimers(); }
+  });
+  it("6. cross-year week: Dec 30 → 2026, Jan 2 → 2027", () => {
+    expect(placeYearlessSendDay("Dec 30", crossYear)).toEqual({ outcome: "placed", day: "2026-12-30" });
+    expect(placeYearlessSendDay("Jan 2, 9:00 AM", crossYear)).toEqual({ outcome: "placed", day: "2027-01-02" });
+    expect(placeYearlessSendDay("Jan 5, 9:00 AM", crossYear)).toEqual({ outcome: "outside-period" });
+  });
+  it("dates that carry a year are not year-less", () => expect(placeYearlessSendDay("Dec 11, 2026 9:00 AM", week)).toEqual({ outcome: "not-yearless" }));
+  it("the copy inside the injected adapter is identical to the exported helper", () => {
+    const body = (source: string, start: number) => { let depth = 0; for (let index = source.indexOf("{", source.indexOf(")", start)); index < source.length; index += 1) { if (source[index] === "{") depth += 1; if (source[index] === "}" && --depth === 0) return source.slice(start, index + 1); } return ""; };
+    const adapter = prepareCampaignsCaptureDocument.toString();
+    const injected = body(adapter, adapter.search(/function placeYearlessSendDay\d*\(/));
+    const canonical = (source: string) => source.replace(/placeYearlessSendDay\d*/g, "placeYearlessSendDay").replace(/\s+/g, "");
+    expect(injected.length).toBeGreaterThan(200);
+    expect(canonical(injected)).toBe(canonical(placeYearlessSendDay.toString()));
   });
 });
