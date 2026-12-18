@@ -21,6 +21,8 @@ export type DashboardFailureCode =
   | "TOP_FLOW_ROWS_NOT_FOUND"
   | "TOP_FLOWS_NO_DATA"
   | "TOP_FLOWS_NON_QUALIFYING_ROW_IN_VIEW"
+  | "TOP_FLOWS_CONVERSION_METRIC_MISMATCH"
+  | "TOP_FLOWS_CONVERSION_METRIC_NOT_CONFIGURED"
   | "KLAVIYO_VIEWPORT_TOO_NARROW"
   | "TARGET_NOT_VISIBLE"
   | "TARGET_BOUNDS_INVALID"
@@ -49,6 +51,12 @@ export interface DashboardTargetDefinition {
   rowLimit?: number;
   /** Reported as the required width when the target cannot fit; travels on the descriptor (the adapter is serialized). */
   minLayoutWidth?: number;
+  /**
+   * Top Flows only: the client's verified conversion metric label (Client Setup). Klaviyo heads the flow table's
+   * conversion column with the account's selected conversion metric, so that column is matched against this label and
+   * nothing else. Missing → the capture fails closed; a different metric on the page → TOP_FLOWS_CONVERSION_METRIC_MISMATCH.
+   */
+  expectedConversionMetric?: string | null;
 }
 
 const definition = (
@@ -72,6 +80,12 @@ export const DASHBOARD_TARGETS: Readonly<Record<DashboardScreenshotType, Dashboa
   overview: definition("overview", "business-performance-summary", "Business performance summary", "BUSINESS_PERFORMANCE_SUMMARY_NOT_FOUND"),
   top_flows: definition("top_flows", "top-performing-flows", "Top performing flows", "TOP_PERFORMING_FLOWS_NOT_FOUND", TOP_FLOW_ROW_COUNT),
 };
+
+/** The descriptor sent to the page: the shared target plus, for Top Flows, the client's verified conversion metric. */
+export function dashboardTargetFor(screenshotType: DashboardScreenshotType, options: { conversionMetric?: string | null } = {}): DashboardTargetDefinition {
+  const base = DASHBOARD_TARGETS[screenshotType];
+  return screenshotType === "top_flows" ? { ...base, expectedConversionMetric: options.conversionMetric?.trim() || null } : base;
+}
 
 export function isDashboardScreenshotType(value: ScreenshotType): value is DashboardScreenshotType {
   return (dashboardScreenshotTypes as readonly ScreenshotType[]).includes(value);
@@ -149,7 +163,9 @@ export async function prepareDashboardCaptureDocument(
       const fail = (code: DashboardFailureCode, message: string): DashboardAdapterResult => ({ ok: false, code, message, diagnostics: (() => { try { return diagnosticSnapshot(code, message); } catch (error) { return { snapshotError: error instanceof Error ? error.message : String(error) }; } })() });
       try {
         const normalize = (value: string | null | undefined) => (value ?? "").replace(/\s+/g, " ").trim().toLocaleLowerCase();
-        const visible = (element: Element) => (element as HTMLElement).innerText?.trim() || element.textContent?.trim() || "";
+        // Top Flows' conversion column is named by the client's verified metric; without it nothing can prove that column.
+        if (target.screenshotType === "top_flows" && !normalize(target.expectedConversionMetric)) return fail("TOP_FLOWS_CONVERSION_METRIC_NOT_CONFIGURED", "Top performing flows needs the client's verified conversion metric from Client Setup to verify its conversion column.");
+        const visible =(element: Element) => (element as HTMLElement).innerText?.trim() || element.textContent?.trim() || "";
         const name = (element: Element) => [element.getAttribute("aria-label"), element.getAttribute("aria-labelledby")?.split(/\s+/).map((id) => document.getElementById(id)?.textContent ?? "").join(" "), visible(element)].filter(Boolean).join(" ");
         // Verbatim copy of campaigns-capture's exported parser (drift-tested): one contiguous range, never two loose dates.
         function parseCampaignPeriodText(value: string | null | undefined): { startDate: string; endDate: string } | null {
@@ -467,21 +483,70 @@ export async function prepareDashboardCaptureDocument(
         const findDashboardCard = () => { const found = structuralCard(); return found && hasExpectedPeriod(paintedText(found.card)) ? found : null; };
         const hasMeaningfulBounds = (card: { width: number; height: number }, heading: DOMRect) =>
           card.width > 0 && card.height > Math.max(80, heading.height * 2);
-        const flowHeaderLabels = ["Flow", "Status", "Type", "Deliveries", "Placed Order", "Percent change"];
-        const hasFlowHeaderLabels = (element: Element) => {
-          const text = separatedText(element);
-          return flowHeaderLabels.every((label) => includes(text, label));
-        };
+        /*
+         * Top performing flows header, resolved semantically. Flow, Status, Type, Deliveries and Percent change are
+         * Klaviyo's own product column labels (identical for every account). The remaining column is headed by the
+         * account's selected conversion metric, so it is matched only against the client's verified metric
+         * (target.expectedConversionMetric) — never a fixed metric name, never a fixed position.
+         */
+        const STRUCTURAL_FLOW_COLUMNS = [["flow", "flow"], ["status", "status"], ["type", "type"], ["deliveries", "deliveries"], ["percentChange", "percent change"]] as const;
+        const expectedMetric = normalize(target.expectedConversionMetric);
+        // Whole-phrase containment on normalized text ("flow" never matches "flows").
+        const hasPhrase = (text: string, phrase: string) => ` ${text} `.includes(` ${phrase} `);
+        const hasStructuralFlowColumns = (element: Element) => { const text = normalize(separatedText(element)); return STRUCTURAL_FLOW_COLUMNS.every(([, label]) => hasPhrase(text, label)); };
+        // The header row: the smallest element around a cell reading exactly "Flow" that holds every structural column
+        // label; otherwise the deepest such element in the card. The conversion column is judged afterwards.
         const findFlowHeader = (card: Element) => {
           const all = Array.from(card.querySelectorAll("*"));
-          const flowLabel = all.find((element) => normalize(separatedText(element)) === "flow") ?? null;
-          let candidate = flowLabel?.parentElement ?? null;
-          while (candidate && candidate !== card) {
-            if (hasFlowHeaderLabels(candidate)) return candidate;
-            candidate = candidate.parentElement;
+          for (const flowLabel of all.filter((element) => normalize(separatedText(element)) === "flow")) {
+            for (let candidate = flowLabel.parentElement; candidate && candidate !== card; candidate = candidate.parentElement) if (hasStructuralFlowColumns(candidate)) return candidate;
           }
-          return all.find((element) => hasFlowHeaderLabels(element)) ?? null;
+          const holding = all.filter(hasStructuralFlowColumns);
+          return holding.find((element) => !holding.some((other) => other !== element && element.contains(other))) ?? null;
         };
+        type FlowHeaderRejection = "structural_columns_missing" | "metric_missing" | "metric_mismatch" | "metric_ambiguous";
+        type FlowHeaderResolution = {
+          header: Element | null; cells: Element[]; mode: "cells" | "phrases" | null;
+          observedHeaders: string[]; normalizedHeaders: string[];
+          resolvedColumns: { flow: number | null; status: number | null; type: number | null; deliveries: number | null; conversionMetric: number | null; percentChange: number | null };
+          observedMetricHeaders: string[]; headerMatched: boolean; rejectionReason: FlowHeaderRejection | null;
+        };
+        const resolveFlowHeader = (card: Element): FlowHeaderResolution => {
+          const none = { flow: null, status: null, type: null, deliveries: null, conversionMetric: null, percentChange: null };
+          const header = findFlowHeader(card);
+          if (!header) return { header: null, cells: [], mode: null, observedHeaders: [], normalizedHeaders: [], resolvedColumns: none, observedMetricHeaders: [], headerMatched: false, rejectionReason: "structural_columns_missing" };
+          const columnCells = Array.from(header.querySelectorAll("th,[role=columnheader]"));
+          const cells = columnCells.length ? columnCells : Array.from(header.children);
+          const observedHeaders = cells.map((cell) => separatedText(cell).replace(/\s+/g, " ").trim().slice(0, 80));
+          const normalizedHeaders = cells.map((cell) => normalize(separatedText(cell)));
+          // A cell carries a label when its own text, or one nested element's text, is exactly that label (nested
+          // spans, a sort indicator or a tooltip beside the label never hide it).
+          const names = cells.map((cell) => new Set([cell, ...Array.from(cell.querySelectorAll("*"))].map((element) => normalize(separatedText(element))).filter(Boolean)));
+          const indexesOf = (label: string) => names.flatMap((set, index) => set.has(label) ? [index] : []);
+          const structural = STRUCTURAL_FLOW_COLUMNS.map(([key, label]) => [key, indexesOf(label)] as const);
+          if (structural.every(([, indexes]) => indexes.length === 1)) {
+            // Cell mode: one header cell per column; every column index comes from its header text.
+            const structuralIndexes = new Set(structural.map(([, indexes]) => indexes[0]!));
+            const metricIndexes = indexesOf(expectedMetric).filter((index) => !structuralIndexes.has(index));
+            const others = observedHeaders.filter((text, index) => !structuralIndexes.has(index) && Boolean(text));
+            const resolvedColumns = { ...none, ...Object.fromEntries(structural.map(([key, indexes]) => [key, indexes[0]!])), conversionMetric: metricIndexes.length === 1 ? metricIndexes[0]! : null };
+            const rejectionReason: FlowHeaderRejection | null = metricIndexes.length === 1 ? null : metricIndexes.length > 1 ? "metric_ambiguous" : others.length ? "metric_mismatch" : "metric_missing";
+            return { header, cells, mode: "cells", observedHeaders, normalizedHeaders, resolvedColumns, observedMetricHeaders: others, headerMatched: rejectionReason === null, rejectionReason };
+          }
+          // Phrase mode (a header without one element per column): what remains after the structural labels must be
+          // exactly the expected metric, so a metric that is only part of another column's name never matches.
+          let remainder = ` ${normalize(separatedText(header))} `;
+          for (const [, label] of STRUCTURAL_FLOW_COLUMNS) remainder = remainder.replace(` ${label} `, " ");
+          remainder = remainder.trim();
+          const rejectionReason: FlowHeaderRejection | null = remainder === expectedMetric ? null : remainder ? "metric_mismatch" : "metric_missing";
+          return { header, cells, mode: "phrases", observedHeaders, normalizedHeaders, resolvedColumns: none, observedMetricHeaders: remainder ? [remainder] : [], headerMatched: rejectionReason === null, rejectionReason };
+        };
+        // Diagnostics for every Top Flows decision: what the header showed and how it was (or was not) mapped.
+        const headerSemanticsOf = (resolution: FlowHeaderResolution, rowCount: number | null) => ({
+          expectedConversionMetric: target.expectedConversionMetric ?? null, cardTitle: target.heading, period: { startDate: expected.startDate, endDate: expected.endDate },
+          mode: resolution.mode, observedHeaders: resolution.observedHeaders, normalizedHeaders: resolution.normalizedHeaders, resolvedColumns: resolution.resolvedColumns,
+          observedMetricHeaders: resolution.observedMetricHeaders, headerMatched: resolution.headerMatched, rejectionReason: resolution.rejectionReason, rowCount,
+        });
         // A `display: contents` row (CSS-grid tables) has no box of its own; its
         // painted extent is the union of its cells.
         const boxOf = (element: Element): { left: number; top: number; right: number; bottom: number; width: number; height: number } => {
@@ -539,12 +604,13 @@ export async function prepareDashboardCaptureDocument(
          * Only that table's rows can qualify: nothing else on Home (Pick up where you left off, campaign cards, drafts,
          * navigation) and nothing else inside the card. Geometry never decides rank; it is only checked afterwards.
          */
-        const flowCandidates = (card: Element, header: Element): { scope: Element; statusColumn: number; candidates: FlowCandidate[] } => {
+        const flowCandidates = (card: Element, header: Element, resolution: FlowHeaderResolution): { scope: Element; statusColumn: number; candidates: FlowCandidate[] } => {
           renderedCache.clear();
           const table = header.closest("table,[role=table],[role=grid]");
           const scope = table && card.contains(table) ? table : card;
-          const headerCells = (() => { const cells = Array.from(header.querySelectorAll("th,[role=columnheader]")); return cells.length ? cells : Array.from(header.children); })();
-          const statusColumn = headerCells.findIndex((cell) => normalize(separatedText(cell)) === "status");
+          // Columns come from the semantic header map, never a fixed index.
+          const headerCells = resolution.cells;
+          const statusColumn = resolution.resolvedColumns.status ?? -1;
           const isHeaderPart = (row: Element) => row === header || row.contains(header) || header.contains(row) || Boolean(row.closest("thead"));
           // A flow row names one flow. A structured element holding several flow links is a wrapper around the list.
           const linkCount = (element: Element) => element.querySelectorAll("a, [role=link]").length;
@@ -594,7 +660,7 @@ export async function prepareDashboardCaptureDocument(
           return { left: Math.max(0, left), right: Math.min(layoutViewport().width, right) };
         };
         type Measurement = { rect: { x: number; y: number; width: number; height: number; left: number; top: number; right: number; bottom: number }; availableRowCount?: number; includedRowCount?: number };
-        type MeasurementIssue = "no_header" | "no_rows" | "non_qualifying_in_view" | "layout_unstable" | "needs_horizontal_scroll" | "too_narrow";
+        type MeasurementIssue = "no_header" | "metric_mismatch" | "no_rows" | "non_qualifying_in_view" | "layout_unstable" | "needs_horizontal_scroll" | "too_narrow";
         const r = (value: number) => Math.round(value * 10) / 10;
         const rectOf = (box: { left: number; top: number; width: number; height: number }) => ({ x: r(box.left), y: r(box.top), w: r(box.width), h: r(box.height) });
         const viewportGeometry = () => {
@@ -607,10 +673,15 @@ export async function prepareDashboardCaptureDocument(
           const cardRect = value.card.getBoundingClientRect();
           const paintedRect = (bottom: number) => { const extent = paintedHorizontalExtent(value.card, bottom); return { x: extent.left, y: cardRect.y, width: extent.right - extent.left, height: bottom - cardRect.top, left: extent.left, top: cardRect.top, right: extent.right, bottom }; };
           if (target.screenshotType !== "top_flows") return { rect: paintedRect(cardRect.bottom) };
-          const header = findFlowHeader(value.card);
-          if (!header) { selection = { decision: "no_header", viewport: viewportGeometry(), card: rectOf(cardRect) }; return "no_header"; }
-          const { scope, statusColumn, candidates } = flowCandidates(value.card, header);
+          const resolution = resolveFlowHeader(value.card); const header = resolution.header;
+          if (!header) { selection = { decision: "no_header", reason: "no element in the card holds the Flow, Status, Type, Deliveries and Percent change column headers", viewport: viewportGeometry(), card: rectOf(cardRect), headerSemantics: headerSemanticsOf(resolution, null) }; return "no_header"; }
+          const { scope, statusColumn, candidates } = flowCandidates(value.card, header, resolution);
           const flowRows = candidates.filter((candidate) => candidate.flowRow);
+          // The conversion column must be the client's verified metric: another metric's values are never captured.
+          if (!resolution.headerMatched) {
+            selection = { decision: "metric_mismatch", reason: `the conversion column is not the verified metric (${resolution.rejectionReason})`, viewport: viewportGeometry(), card: rectOf(cardRect), header: rectOf(boxOf(header)), headerSemantics: headerSemanticsOf(resolution, flowRows.length) };
+            return "metric_mismatch";
+          }
           const qualifying = flowRows.filter((candidate) => candidate.qualifying);
           // Chrome serializes this function, so the limit travels on the target descriptor. Never pad: 1-4 rows are the real count.
           const included = qualifying.slice(0, target.rowLimit ?? 5);
@@ -619,6 +690,7 @@ export async function prepareDashboardCaptureDocument(
           const decide = <T extends MeasurementIssue | "ok">(decision: T, reason: string): T => {
             selection = {
               decision, reason, viewport: viewportGeometry(), card: rectOf(cardRect), header: rectOf(headerBox), table: rectOf(boxOf(scope)), tableIsCard: scope === value.card,
+              headerSemantics: headerSemanticsOf(resolution, flowRows.length),
               visibleArea: { left: r(area.left), top: r(area.top), right: r(area.right), bottom: r(area.bottom) }, statusColumn,
               availableRowCount: qualifying.length, includedRowCount: included.length, lastIncludedRank: last ? candidates.indexOf(last) + 1 : null,
               candidates: candidates.slice(0, 15).map((candidate, index) => ({
@@ -687,6 +759,14 @@ export async function prepareDashboardCaptureDocument(
         resolved.card.scrollIntoView?.({ block: "nearest", inline: "nearest", behavior: "auto" });
         stageTimingsMs.scrollMs = Math.max(0, Math.round(performance.now() - scrollStartedAt));
         const measurementFailure = (value: MeasurementIssue) => {
+          if (value === "metric_mismatch") {
+            const semantics = (selection?.headerSemantics ?? {}) as { expectedConversionMetric?: string | null; observedMetricHeaders?: string[]; observedHeaders?: string[]; rejectionReason?: string | null };
+            const observed = semantics.observedMetricHeaders ?? [];
+            const failure = fail("TOP_FLOWS_CONVERSION_METRIC_MISMATCH", observed.length
+              ? `Top performing flows shows the conversion metric ${observed.map((text) => `"${text}"`).join(", ")}, but this client's verified conversion metric is "${semantics.expectedConversionMetric ?? ""}". Select it in Klaviyo Home's Conversion metric control, or correct Client Setup.`
+              : `Top performing flows shows no "${semantics.expectedConversionMetric ?? ""}" conversion column.`);
+            return failure.ok ? failure : { ...failure, diagnostics: { ...(failure.diagnostics ?? {}), expectedMetric: semantics.expectedConversionMetric ?? null, observedMetricHeaders: observed, observedHeaders: semantics.observedHeaders ?? [], rejectionReason: semantics.rejectionReason ?? null } };
+          }
           if (value === "no_rows") return fail("TOP_FLOWS_NO_DATA", "Top performing flows showed its table header but no usable flow rows for the selected month.");
           if (value === "non_qualifying_in_view") return fail("TOP_FLOWS_NON_QUALIFYING_ROW_IN_VIEW", "A Draft flow is ranked between the top Live/Manual flows, so a contiguous Top Flows crop would show a flow it does not count.");
           if (value === "too_narrow") {
@@ -731,7 +811,7 @@ export async function prepareDashboardCaptureDocument(
           positioning.push({ axis: "x", scroller: scrollerName(scroller), scrollLeftBefore: Math.round(before), scrollLeftAfter: Math.round(scroller.scrollLeft), delta: Math.round(delta), target: { left: Math.round(box.left), right: Math.round(box.right) }, visibleArea: { left: Math.round(area.left), right: Math.round(area.right) } });
           await nextFrame(); await pause(200);
         };
-        const SEMANTIC_ISSUES: readonly MeasurementIssue[] = ["no_header", "no_rows", "non_qualifying_in_view", "too_narrow"];
+        const SEMANTIC_ISSUES: readonly MeasurementIssue[] = ["no_header", "metric_mismatch", "no_rows", "non_qualifying_in_view", "too_narrow"];
         let previous: Measurement["rect"] | null = null; let stable = 0; let placements = 0;
         let lastIssue: MeasurementIssue | null = null; let issueRepeats = 0; let measuredLayoutWidth = layoutViewport().width;
         for (let attempt = 0; attempt < 16; attempt += 1) {

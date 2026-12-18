@@ -24,7 +24,8 @@ export class DashboardAutoCaptureController {
       if (!isDashboardScreenshotType(request.screenshotType)) {
         await this.fail(request, "CAPTURE_FAILED", "This section is not a proven Klaviyo dashboard capture."); return;
       }
-      prepared = await this.navigation.prepare(request.screenshotType, request.period, request.accountUrl, request.recovery);
+      // Top Flows' conversion column is verified against the client's own verified conversion metric (Client Setup).
+      prepared = await this.navigation.prepare(request.screenshotType, request.period, request.accountUrl, request.recovery, request.conversionMetric ?? null);
       if (prepared.kind === "failed") { await this.fail(request, prepared.code, prepared.message, prepared.diagnostics); return; }
       if (!this.capture.captureVisibleTabFor) { await this.fail(request, "CAPTURE_FAILED", "The verified Klaviyo tab could not be captured safely."); return; }
       await this.store.set({ request, stage: "capturing" });

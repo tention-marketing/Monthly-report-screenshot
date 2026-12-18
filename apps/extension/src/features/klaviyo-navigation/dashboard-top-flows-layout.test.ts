@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { DASHBOARD_TARGETS, prepareDashboardCaptureDocument, type DashboardAdapterResult } from "./dashboard-capture.js";
+import { DASHBOARD_TARGETS, dashboardTargetFor, prepareDashboardCaptureDocument, type DashboardAdapterResult } from "./dashboard-capture.js";
 
 /**
  * Windows run 7417360d (Club Furniture, October 2026): Executive Summary passed, Top 5 Flows failed 5/5 with
@@ -8,6 +8,8 @@ import { DASHBOARD_TARGETS, prepareDashboardCaptureDocument, type DashboardAdapt
  * each platform's geometry. The capture decision must not depend on that geometry.
  */
 const period = { startDate: "2026-10-01", endDate: "2026-10-31", previousStartDate: "2026-09-01", previousEndDate: "2026-09-30" };
+// These fixtures show the conversion column of a client whose verified conversion metric is "Placed Order".
+const PLACED_ORDER_TOP_FLOWS = dashboardTargetFor("top_flows", { conversionMetric: "Placed Order" });
 const injected = new Function("target", "expected", `return (${prepareDashboardCaptureDocument.toString()})(target, expected);`) as typeof prepareDashboardCaptureDocument;
 
 interface Geometry {
@@ -117,7 +119,7 @@ afterEach(() => {
 describe("Windows layout: classic scrollbars, zoom, side panel and reflow give the same Top Flows decision", () => {
   it.each(PROFILES.map((profile) => [profile.name, profile] as const))("1–6. %s: scrolls the card into view and captures exactly the top 5 of 10 Live flows", async (_name, profile) => {
     install(profile, clubFurnitureRows(10));
-    const result = await injected(DASHBOARD_TARGETS.top_flows, period);
+    const result = await injected(PLACED_ORDER_TOP_FLOWS, period);
     expectFiveRowCrop(result);
     // Wherever the card started, it was brought fully into view: scrolled only when it did not already fit.
     if (profile.cardTop + 110 + profile.headerHeight + 5 * profile.rowHeight > profile.innerHeight) expect(scrollTop).toBeGreaterThan(0);
@@ -127,7 +129,7 @@ describe("Windows layout: classic scrollbars, zoom, side panel and reflow give t
     const decisions: unknown[] = [];
     for (const profile of PROFILES) {
       install(profile, clubFurnitureRows(10));
-      const result = await injected(DASHBOARD_TARGETS.top_flows, period);
+      const result = await injected(PLACED_ORDER_TOP_FLOWS, period);
       const selection = result.ok ? (result.targetRect.layoutEvidence as { selection?: { candidates?: Array<Record<string, unknown>> } }).selection : null;
       decisions.push({ ok: result.ok, included: result.ok ? result.targetRect.includedRowCount : null, rows: selection?.candidates?.map(({ rank, status, included }) => ({ rank, status, included })) });
       vi.restoreAllMocks();
@@ -146,7 +148,7 @@ describe("Windows layout: classic scrollbars, zoom, side panel and reflow give t
       if (this.id === "cf-header" && ++headerReads === 2) layout = { ...panelOpen };
       return original.call(this);
     });
-    const result = await injected(DASHBOARD_TARGETS.top_flows, period);
+    const result = await injected(PLACED_ORDER_TOP_FLOWS, period);
     expect(headerReads).toBeGreaterThan(2);
     expectFiveRowCrop(result);
     expect(layout.innerWidth).toBe(panelOpen.innerWidth);
@@ -155,7 +157,7 @@ describe("Windows layout: classic scrollbars, zoom, side panel and reflow give t
   it("8. horizontal-scroll layout: a page scrolled sideways is scrolled back until every flow column is visible", async () => {
     install(PROFILES[1]!, clubFurnitureRows(10), { scrollWidth: 2_200 });
     scrollLeft = 600; // the card's left columns are off-screen to the left
-    const result = await injected(DASHBOARD_TARGETS.top_flows, period);
+    const result = await injected(PLACED_ORDER_TOP_FLOWS, period);
     expectFiveRowCrop(result);
     expect(scrollLeft).toBeLessThan(600);
     const header = document.getElementById("cf-header")!.getBoundingClientRect();
@@ -165,7 +167,7 @@ describe("Windows layout: classic scrollbars, zoom, side panel and reflow give t
 
   it("9. Top Flows initially far below the viewport is scrolled into view, never measured off-screen", async () => {
     install({ ...PROFILES[2]!, cardTop: 2_400 }, clubFurnitureRows(10));
-    const result = await injected(DASHBOARD_TARGETS.top_flows, period);
+    const result = await injected(PLACED_ORDER_TOP_FLOWS, period);
     expectFiveRowCrop(result);
     expect(scrollTop).toBeGreaterThan(1_400);
   }, 20_000);
@@ -179,42 +181,42 @@ describe("Windows layout: classic scrollbars, zoom, side panel and reflow give t
       if (!reflowed && scrollTop > 0) { reflowed = true; layout = { ...layout, cardTop: layout.cardTop + 180, rowHeight: 88 }; }
       return original.call(this);
     });
-    const result = await injected(DASHBOARD_TARGETS.top_flows, period);
+    const result = await injected(PLACED_ORDER_TOP_FLOWS, period);
     expect(reflowed).toBe(true);
     expectFiveRowCrop(result);
   }, 20_000);
 
   it("11. a draft flow card from \"Pick up where you left off\" painted inside the card band is never a Top Flows row", async () => {
     install(PROFILES[1]!, clubFurnitureRows(10), { pickupInsideCard: true });
-    const result = await injected(DASHBOARD_TARGETS.top_flows, period);
+    const result = await injected(PLACED_ORDER_TOP_FLOWS, period);
     expectFiveRowCrop(result);
   }, 20_000);
 
   it("11b. \"Pick up where you left off\" beside the card (title not a heading element) never joins the card", async () => {
     install(PROFILES[2]!, clubFurnitureRows(10), { pickupBesideCard: true });
-    const result = await injected(DASHBOARD_TARGETS.top_flows, period);
+    const result = await injected(PLACED_ORDER_TOP_FLOWS, period);
     expectFiveRowCrop(result);
   }, 20_000);
 
   it("12. exactly 5 qualifying rows: all 5 captured", async () => {
     install(PROFILES[1]!, clubFurnitureRows(5));
-    expectFiveRowCrop(await injected(DASHBOARD_TARGETS.top_flows, period), 5, 5);
+    expectFiveRowCrop(await injected(PLACED_ORDER_TOP_FLOWS, period), 5, 5);
   }, 20_000);
 
   it.each([1, 2, 3, 4])("13. %i qualifying rows: captured as the real count, never padded", async (count) => {
     install(PROFILES[2]!, clubFurnitureRows(count));
-    expectFiveRowCrop(await injected(DASHBOARD_TARGETS.top_flows, period), count, count);
+    expectFiveRowCrop(await injected(PLACED_ORDER_TOP_FLOWS, period), count, count);
   }, 20_000);
 
   it("14. zero flows keeps the typed no-data contract on Windows geometry", async () => {
     install(PROFILES[1]!, []);
-    await expect(injected(DASHBOARD_TARGETS.top_flows, period)).resolves.toMatchObject({ ok: false, code: "TOP_FLOWS_NO_DATA" });
+    await expect(injected(PLACED_ORDER_TOP_FLOWS, period)).resolves.toMatchObject({ ok: false, code: "TOP_FLOWS_NO_DATA" });
   }, 20_000);
 
   it.each(PROFILES.map((profile) => [profile.name, profile] as const))("verification is not weakened (%s): a Draft flow ranked inside the top 5 still fails closed with its exact code and the rejected row", async (_name, profile) => {
     const rows = clubFurnitureRows(10); rows[2] = { ...rows[2]!, status: "Draft" };
     install(profile, rows);
-    const result = await injected(DASHBOARD_TARGETS.top_flows, period);
+    const result = await injected(PLACED_ORDER_TOP_FLOWS, period);
     expect(result).toMatchObject({ ok: false, code: "TOP_FLOWS_NON_QUALIFYING_ROW_IN_VIEW" });
     const selection = (result as { diagnostics?: { selection?: Record<string, unknown> } }).diagnostics?.selection as { decision: string; viewport: Record<string, unknown>; candidates: Array<Record<string, unknown>> };
     expect(selection.decision).toBe("non_qualifying_in_view");
@@ -227,7 +229,7 @@ describe("Windows layout: classic scrollbars, zoom, side panel and reflow give t
     rows[1] = { ...rows[1]!, name: "TM | Draft Recovery |" };
     rows[7] = { ...rows[7]!, name: "TM | Live Event Reminder |", status: "Draft" };
     install(PROFILES[1]!, rows);
-    expectFiveRowCrop(await injected(DASHBOARD_TARGETS.top_flows, period), 5, 9);
+    expectFiveRowCrop(await injected(PLACED_ORDER_TOP_FLOWS, period), 5, 9);
   }, 20_000);
 
   it("rows overlapping for a moment (mid-animation) are a layout still moving, not a Draft in range", async () => {
@@ -240,12 +242,12 @@ describe("Windows layout: classic scrollbars, zoom, side panel and reflow give t
       if (!settled && row && Number(row.dataset.row) >= 5) return rowBox(1);
       return original.call(this);
     });
-    expectFiveRowCrop(await injected(DASHBOARD_TARGETS.top_flows, period));
+    expectFiveRowCrop(await injected(PLACED_ORDER_TOP_FLOWS, period));
   }, 20_000);
 
   it("a flow table wider than Klaviyo's layout fails as KLAVIYO_VIEWPORT_TOO_NARROW with actual and required width, never VIEW_NOT_SELECTED", async () => {
     install({ ...PROFILES[1]!, innerWidth: 1100, cardLeft: 40, tableWidth: 1150 }, clubFurnitureRows(10));
-    const result = await injected(DASHBOARD_TARGETS.top_flows, period);
+    const result = await injected(PLACED_ORDER_TOP_FLOWS, period);
     expect(result).toMatchObject({ ok: false, code: "KLAVIYO_VIEWPORT_TOO_NARROW" });
     const selection = (result as { diagnostics?: { selection?: { actualWidth: number; requiredWidth: number } } }).diagnostics?.selection;
     expect(selection?.actualWidth).toBe(1100 - 17);
@@ -255,7 +257,7 @@ describe("Windows layout: classic scrollbars, zoom, side panel and reflow give t
 
   it("success evidence records the selection geometry without any flow text", async () => {
     install(PROFILES[2]!, clubFurnitureRows(10));
-    const result = await injected(DASHBOARD_TARGETS.top_flows, period);
+    const result = await injected(PLACED_ORDER_TOP_FLOWS, period);
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     const evidence = result.targetRect.layoutEvidence as { selection: Record<string, unknown> };

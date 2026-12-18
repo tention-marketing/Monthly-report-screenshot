@@ -54,6 +54,9 @@ const BY_CODE: Record<string, FailureCategory> = {
   // "…_ROW_IN_VIEW" is about rows inside the crop, not a Klaviyo view selector; the word fallback below read it as
   // VIEW_NOT_SELECTED (Windows run 7417360d).
   TOP_FLOWS_NON_QUALIFYING_ROW_IN_VIEW: "CARD_NOT_READY", TOP_FLOW_ROWS_NOT_FOUND: "CARD_NOT_READY",
+  // The page shows another conversion metric than the client's verified one (or none is configured): retrying the same
+  // page cannot change that, and capturing it would put the wrong metric in the report.
+  TOP_FLOWS_CONVERSION_METRIC_MISMATCH: "CONFIGURATION", TOP_FLOWS_CONVERSION_METRIC_NOT_CONFIGURED: "CONFIGURATION",
 };
 
 export function classifyFailure(code: string, message = ""): { category: FailureCategory; permanent: boolean; knownFailure: string | null } {
@@ -153,5 +156,13 @@ export const KNOWN_FAILURES: readonly KnownFailure[] = [
     recovery: "The crop is placed inside the painted area (layout viewport ∩ clipping ancestors) by scrolling the card's own scroller; an in-flow Composer/assistant dock is collapsed only when the card cannot otherwise fit; floating non-report layers (whole chain, incl. static wrappers) are hidden with visibility+opacity, then the crop is re-measured and re-verified. Page content and modals still block. Every attempt records viewport, target, clip area and each occluder's element, text, rect, intersection and action.",
     regressionTest: "Windows Subscriber Growth occlusion: Ask Composer handled automatically, never captured through",
     matches: (code) => code === "SUBSCRIBER_GROWTH_TARGET_OCCLUDED",
+  },
+  {
+    id: "TOP_FLOWS_FIXED_CONVERSION_METRIC_HEADER", discovered: "2026-12-18 (Adept Engraving LLC, weekly Dec 11–17, 2026: Top Flows failed 5/5 with TOP_FLOW_ROWS_NOT_FOUND, selection.decision no_header, card found)", category: "CONFIGURATION",
+    subsystem: "Home dashboard adapter (Top performing flows header recognition)",
+    rootCause: "The flow-table header had to contain the literal labels Flow, Status, Type, Deliveries, Placed Order and Percent change. Klaviyo heads the conversion column with the account's selected conversion metric; an account on Checkout Success never matched, so no header was found although the card and rows were present.",
+    recovery: "The header is resolved by Klaviyo's structural column labels; the conversion column must equal the client's verified conversion metric (Client Setup, carried on the capture request). Columns are mapped by header text, never position. A different metric fails at once with TOP_FLOWS_CONVERSION_METRIC_MISMATCH (expectedMetric, observedMetricHeaders); a missing metric fails with TOP_FLOWS_CONVERSION_METRIC_NOT_CONFIGURED.",
+    regressionTest: "live fixture (Adept Engraving, weekly Dec 11–17): Checkout Success headers resolve semantically and the top 5 flows are captured",
+    matches: (code) => code === "TOP_FLOWS_CONVERSION_METRIC_MISMATCH",
   },
 ];

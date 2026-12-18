@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { canonicalDashboardScreenshotTypes, DASHBOARD_TARGETS, isCanonicalDashboardScreenshotType, prepareDashboardCaptureDocument } from "./dashboard-capture.js";
+import { canonicalDashboardScreenshotTypes, DASHBOARD_TARGETS, dashboardTargetFor, isCanonicalDashboardScreenshotType, prepareDashboardCaptureDocument } from "./dashboard-capture.js";
 import { installRangeCalendar, type RangeCalendarOptions } from "./test-support/range-calendar.js";
 
 const period = { startDate: "2026-07-01", endDate: "2026-07-31", previousStartDate: "2026-06-01", previousEndDate: "2026-06-30" };
+// These fixtures show the conversion column of a client whose verified conversion metric is "Placed Order".
+const PLACED_ORDER_TOP_FLOWS = dashboardTargetFor("top_flows", { conversionMetric: "Placed Order" });
 
 function rect(left = 10, top = 20, width = 900, height = 532): DOMRect {
   return { x: left, y: top, width, height, left, top, right: left + width, bottom: top + height, toJSON: () => ({}) } as DOMRect;
@@ -102,7 +104,7 @@ describe("Klaviyo home dashboard semantic capture adapter", () => {
 
   it("captures through row five, not row six, when ten Top Flows rows are rendered", async () => {
     dashboard(undefined, 10);
-    const result = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.top_flows, period);
+    const result = await prepareDashboardCaptureDocument(PLACED_ORDER_TOP_FLOWS, period);
     expect(result).toMatchObject({ ok: true, targetRect: { x: 10, y: 20, width: 900, height: 420, availableRowCount: 10, includedRowCount: 5 } });
     if (!result.ok) throw new Error("Expected a Top Flows target.");
     expect(result.targetRect.y).toBeLessThanOrEqual(document.querySelector<HTMLElement>("#flows-heading")!.getBoundingClientRect().top);
@@ -114,7 +116,7 @@ describe("Klaviyo home dashboard semantic capture adapter", () => {
 
   it.each([[6, 5], [5, 5], [4, 4], [3, 3], [1, 1]])("with %i usable rows, automatically captures exactly %i rows and reports the real count", async (available, included) => {
     dashboard(undefined, available);
-    const result = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.top_flows, period);
+    const result = await prepareDashboardCaptureDocument(PLACED_ORDER_TOP_FLOWS, period);
     expect(result).toMatchObject({ ok: true, targetRect: { y: 20, height: 170 + 50 * included, availableRowCount: available, includedRowCount: included } });
     if (!result.ok) throw new Error("Expected a Top Flows target.");
     const bottom = result.targetRect.y + result.targetRect.height;
@@ -126,13 +128,13 @@ describe("Klaviyo home dashboard semantic capture adapter", () => {
 
   it("fails closed with a typed no-data result when the card header renders but zero usable rows exist", async () => {
     dashboard(undefined, 0);
-    await expect(prepareDashboardCaptureDocument(DASHBOARD_TARGETS.top_flows, period)).resolves.toMatchObject({ ok: false, code: "TOP_FLOWS_NO_DATA" });
+    await expect(prepareDashboardCaptureDocument(PLACED_ORDER_TOP_FLOWS, period)).resolves.toMatchObject({ ok: false, code: "TOP_FLOWS_NO_DATA" });
   });
 
   it("counts a Manual flow ranked inside the top five, so the crop never shows a sixth flow", async () => {
     dashboard(undefined, 7);
     document.querySelector('#flows-card [data-flow-row="4"]')!.children[1]!.textContent = "Manual";
-    const result = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.top_flows, period);
+    const result = await prepareDashboardCaptureDocument(PLACED_ORDER_TOP_FLOWS, period);
     expect(result).toMatchObject({ ok: true, targetRect: { height: 420, availableRowCount: 7, includedRowCount: 5 } });
     if (!result.ok) throw new Error("Expected a Top Flows target.");
     expect(result.targetRect.y + result.targetRect.height).toBeLessThan(document.querySelector<HTMLElement>('[data-flow-row="5"]')!.getBoundingClientRect().top);
@@ -141,13 +143,13 @@ describe("Klaviyo home dashboard semantic capture adapter", () => {
   it("fails closed when a Draft flow sits between the counted top flows instead of painting a flow it does not count", async () => {
     dashboard(undefined, 7);
     document.querySelector('#flows-card [data-flow-row="2"]')!.children[1]!.textContent = "Draft";
-    await expect(prepareDashboardCaptureDocument(DASHBOARD_TARGETS.top_flows, period)).resolves.toMatchObject({ ok: false, code: "TOP_FLOWS_NON_QUALIFYING_ROW_IN_VIEW" });
+    await expect(prepareDashboardCaptureDocument(PLACED_ORDER_TOP_FLOWS, period)).resolves.toMatchObject({ ok: false, code: "TOP_FLOWS_NON_QUALIFYING_ROW_IN_VIEW" });
   });
 
   it("does not count non-Live rows as usable flows", async () => {
     dashboard(undefined, 4);
     document.querySelectorAll("#flows-card tbody tr").forEach((row) => { row.children[1]!.textContent = "Draft"; });
-    await expect(prepareDashboardCaptureDocument(DASHBOARD_TARGETS.top_flows, period)).resolves.toMatchObject({ ok: false, code: "TOP_FLOWS_NO_DATA" });
+    await expect(prepareDashboardCaptureDocument(PLACED_ORDER_TOP_FLOWS, period)).resolves.toMatchObject({ ok: false, code: "TOP_FLOWS_NO_DATA" });
   });
 
   it("treats Klaviyo Home Top performing flows (default view) as canonical with a five-row limit", () => {
@@ -159,10 +161,10 @@ describe("Klaviyo home dashboard semantic capture adapter", () => {
   it("rejects Top Flows from the retired Business Review route and a Business Review-style flow card on Home", async () => {
     dashboard(undefined, 10);
     window.history.replaceState({}, "", "/analytics/dashboards/01HWZSHD83RW7CYWQ6EVVQD2BK");
-    await expect(prepareDashboardCaptureDocument(DASHBOARD_TARGETS.top_flows, period)).resolves.toMatchObject({ ok: false, code: "DASHBOARD_NOT_FOUND" });
+    await expect(prepareDashboardCaptureDocument(PLACED_ORDER_TOP_FLOWS, period)).resolves.toMatchObject({ ok: false, code: "DASHBOARD_NOT_FOUND" });
     vi.restoreAllMocks(); dashboard(undefined, 10);
     document.querySelector("#flows-heading")!.textContent = "Flow Performance Summary";
-    await expect(prepareDashboardCaptureDocument(DASHBOARD_TARGETS.top_flows, period)).resolves.toMatchObject({ ok: false, code: "TOP_PERFORMING_FLOWS_NOT_FOUND" });
+    await expect(prepareDashboardCaptureDocument(PLACED_ORDER_TOP_FLOWS, period)).resolves.toMatchObject({ ok: false, code: "TOP_PERFORMING_FLOWS_NOT_FOUND" });
   });
 
   it("requires the Top performing flows card itself to show the exact report month", async () => {
@@ -170,7 +172,7 @@ describe("Klaviyo home dashboard semantic capture adapter", () => {
     try {
       dashboard(undefined, 10);
       document.querySelector("#flows-card p")!.textContent = "Jun 1, 2026 – Jun 30, 2026";
-      const result = prepareDashboardCaptureDocument(DASHBOARD_TARGETS.top_flows, period);
+      const result = prepareDashboardCaptureDocument(PLACED_ORDER_TOP_FLOWS, period);
       await vi.advanceTimersByTimeAsync(20_000);
       await expect(result).resolves.toMatchObject({ ok: false, code: "REPORT_PERIOD_NOT_CONFIRMED", diagnostics: { periodSetting: { cardPeriodText: expect.stringContaining("Jun 1, 2026 – Jun 30, 2026") } } });
     } finally { vi.useRealTimers(); }
@@ -205,21 +207,21 @@ describe("Klaviyo home dashboard semantic capture adapter", () => {
     dashboard(undefined, 10);
     document.querySelector("#flows-card thead")!.remove();
     document.querySelector("#flows-card p")!.insertAdjacentHTML("afterend", "<span>Flow</span><span>Status</span><span>Deliveries</span>");
-    await expect(prepareDashboardCaptureDocument(DASHBOARD_TARGETS.top_flows, period)).resolves.toMatchObject({ ok: false, code: "TOP_FLOW_ROWS_NOT_FOUND" });
+    await expect(prepareDashboardCaptureDocument(PLACED_ORDER_TOP_FLOWS, period)).resolves.toMatchObject({ ok: false, code: "TOP_FLOW_ROWS_NOT_FOUND" });
   });
 
   it("never clicks a flow name or opens Flow Builder while preparing Top Flows", async () => {
     dashboardWithDivFlows(undefined, 10);
     const clicked = vi.fn();
     document.querySelectorAll("#div-flows-card a").forEach((link) => link.addEventListener("click", (event) => { event.preventDefault(); clicked(); }));
-    await expect(prepareDashboardCaptureDocument(DASHBOARD_TARGETS.top_flows, period)).resolves.toMatchObject({ ok: true, targetRect: { includedRowCount: 5 } });
+    await expect(prepareDashboardCaptureDocument(PLACED_ORDER_TOP_FLOWS, period)).resolves.toMatchObject({ ok: true, targetRect: { includedRowCount: 5 } });
     expect(clicked).not.toHaveBeenCalled();
     expect(window.location.pathname).toBe("/dashboard");
   });
 
   it("discovers a non-native div flow list from split semantic header labels and linked live rows", async () => {
     dashboardWithDivFlows(undefined, 10);
-    const result = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.top_flows, period);
+    const result = await prepareDashboardCaptureDocument(PLACED_ORDER_TOP_FLOWS, period);
     expect(result).toMatchObject({ ok: true, targetRect: { x: 10, y: 20, width: 900, height: 420, availableRowCount: 10, includedRowCount: 5 } });
     if (!result.ok) throw new Error("Expected a div-based Top Flows target.");
     expect(result.targetRect.y + result.targetRect.height).toBeLessThan(document.querySelector<HTMLElement>('[data-div-flow-row="5"]')!.getBoundingClientRect().top);
@@ -227,7 +229,7 @@ describe("Klaviyo home dashboard semantic capture adapter", () => {
 
   it("never treats an unrelated sidebar Flows link as a card row", async () => {
     dashboardWithDivFlows(undefined, 0);
-    await expect(prepareDashboardCaptureDocument(DASHBOARD_TARGETS.top_flows, period)).resolves.toMatchObject({ ok: false, code: "TOP_FLOWS_NO_DATA" });
+    await expect(prepareDashboardCaptureDocument(PLACED_ORDER_TOP_FLOWS, period)).resolves.toMatchObject({ ok: false, code: "TOP_FLOWS_NO_DATA" });
   });
 
   it("rejects a heading-sized semantic card without creating a capture target", async () => {
@@ -261,7 +263,7 @@ describe("Klaviyo home dashboard semantic capture adapter", () => {
     window.history.replaceState({}, "", "/analytics/dashboards/business-review");
     await expect(prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, period)).resolves.toMatchObject({ ok: false, code: "DASHBOARD_NOT_FOUND" });
     window.history.replaceState({}, "", "/campaigns");
-    await expect(prepareDashboardCaptureDocument(DASHBOARD_TARGETS.top_flows, period)).resolves.toMatchObject({ ok: false, code: "DASHBOARD_NOT_FOUND" });
+    await expect(prepareDashboardCaptureDocument(PLACED_ORDER_TOP_FLOWS, period)).resolves.toMatchObject({ ok: false, code: "DASHBOARD_NOT_FOUND" });
   });
 
   it.each([
@@ -374,7 +376,7 @@ describe("Klaviyo home dashboard semantic capture adapter", () => {
       });
       document.body.append(dialog);
     });
-    await expect(prepareDashboardCaptureDocument(DASHBOARD_TARGETS.top_flows, period)).resolves.toMatchObject({ ok: true, targetRect: { x: 30, y: 30, width: 900, height: 420, availableRowCount: 6, includedRowCount: 5 } });
+    await expect(prepareDashboardCaptureDocument(PLACED_ORDER_TOP_FLOWS, period)).resolves.toMatchObject({ ok: true, targetRect: { x: 30, y: 30, width: 900, height: 420, availableRowCount: 6, includedRowCount: 5 } });
   });
 
   it("fails closed for wrong or partial dates, missing cards, invisible targets, and unstable layout", async () => {
@@ -386,7 +388,7 @@ describe("Klaviyo home dashboard semantic capture adapter", () => {
     dashboard(); document.getElementById("summary-card")!.remove();
     await expect(prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, period)).resolves.toMatchObject({ ok: false, code: "BUSINESS_PERFORMANCE_SUMMARY_NOT_FOUND" });
     vi.restoreAllMocks(); dashboard(); document.getElementById("flows-card")!.remove();
-    await expect(prepareDashboardCaptureDocument(DASHBOARD_TARGETS.top_flows, period)).resolves.toMatchObject({ ok: false, code: "TOP_PERFORMING_FLOWS_NOT_FOUND" });
+    await expect(prepareDashboardCaptureDocument(PLACED_ORDER_TOP_FLOWS, period)).resolves.toMatchObject({ ok: false, code: "TOP_PERFORMING_FLOWS_NOT_FOUND" });
     vi.restoreAllMocks(); dashboard(); vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(() => rect(0, -4));
     await expect(prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, period)).resolves.toMatchObject({ ok: false, code: "TARGET_NOT_VISIBLE" });
     vi.restoreAllMocks(); dashboard(); let frames = 0;
@@ -446,7 +448,7 @@ describe("Top performing flows with display:contents grid rows", () => {
 
   it.each([[9, 5], [5, 5], [3, 3], [1, 1]])("counts %i real rows (not their shared container) and keeps the first %i", async (available, included) => {
     gridDashboard(available);
-    const result = await injected(DASHBOARD_TARGETS.top_flows, period);
+    const result = await injected(PLACED_ORDER_TOP_FLOWS, period);
     expect(result).toMatchObject({ ok: true, targetRect: { availableRowCount: available, includedRowCount: included } });
     if (!result.ok) return;
     expect(result.targetRect.y + result.targetRect.height).toBe(220 + included * 56);
@@ -454,7 +456,7 @@ describe("Top performing flows with display:contents grid rows", () => {
 
   it("crops the painted table width, not the narrower wrapper box", async () => {
     gridDashboard(9);
-    const result = await injected(DASHBOARD_TARGETS.top_flows, period);
+    const result = await injected(PLACED_ORDER_TOP_FLOWS, period);
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.targetRect.x).toBe(WRAPPER.left);
@@ -463,7 +465,7 @@ describe("Top performing flows with display:contents grid rows", () => {
 
   it("still fails closed with zero usable rows", async () => {
     gridDashboard(0);
-    await expect(injected(DASHBOARD_TARGETS.top_flows, period)).resolves.toMatchObject({ ok: false, code: "TOP_FLOWS_NO_DATA" });
+    await expect(injected(PLACED_ORDER_TOP_FLOWS, period)).resolves.toMatchObject({ ok: false, code: "TOP_FLOWS_NO_DATA" });
   });
 });
 
@@ -491,14 +493,14 @@ describe("Top performing flows inside a single wrapper row", () => {
 
   it.each([[9, 5], [4, 4], [1, 1]])("counts each of %i flows instead of the wrapper and includes %i", async (available, included) => {
     wrappedDashboard(available);
-    const result = await injected(DASHBOARD_TARGETS.top_flows, period);
+    const result = await injected(PLACED_ORDER_TOP_FLOWS, period);
     expect(result).toMatchObject({ ok: true, targetRect: { availableRowCount: available, includedRowCount: included } });
     if (result.ok) expect(result.targetRect.y + result.targetRect.height).toBe(180 + included * 56);
   });
 
   it("records geometry-only layout evidence for diagnosis", async () => {
     wrappedDashboard(9);
-    const result = await injected(DASHBOARD_TARGETS.top_flows, period);
+    const result = await injected(PLACED_ORDER_TOP_FLOWS, period);
     expect(result.ok && result.targetRect.layoutEvidence).toMatchObject({ window: { innerWidth: expect.any(Number) }, card: { tag: "section", links: 9 }, structuredRows: { count: 1 } });
     expect(JSON.stringify(result.ok ? result.targetRect.layoutEvidence : null)).not.toContain("Flow 1");
   });
@@ -609,7 +611,7 @@ describe("report month reconciliation from any leftover Klaviyo Home range", () 
     ["leap-year February 2028 report", september, monthPeriod("2028-02-01", "2028-02-29", "2028-01-01", "2028-01-31"), ["Feb 01, 2028", "Feb 29, 2028"]],
   ])("%s", async (_case, left, report, committed) => {
     const home = homeLeftOn(left);
-    const outcome = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.top_flows, report);
+    const outcome = await prepareDashboardCaptureDocument(PLACED_ORDER_TOP_FLOWS, report);
     expect(describeOutcome(outcome)).toBe("ok");
     expect(outcome).toMatchObject({ ok: true, observedPeriod: { startDate: report.startDate, endDate: report.endDate } });
     expect(home.committed()).toEqual(committed);
@@ -738,7 +740,7 @@ describe("Klaviyo combined date-range control: the calendar sets any report mont
 
   it("a page already on the report month is used as it is: no picker, no calendar, no Apply", async () => {
     const home = homeWithRangeControl(month("2026-04-01", "2026-04-30"));
-    const outcome = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.top_flows, month("2026-04-01", "2026-04-30"));
+    const outcome = await prepareDashboardCaptureDocument(PLACED_ORDER_TOP_FLOWS, month("2026-04-01", "2026-04-30"));
     expect(outcome).toMatchObject({ ok: true, observedPeriod: { startDate: "2026-04-01", endDate: "2026-04-30" } });
     expect(home.calendar.clicked()).toEqual([]); expect(home.applyClicks()).toBe(0);
   });
@@ -865,7 +867,7 @@ describe("Business performance summary values for the report cover", () => {
 
   it("reads no cover values for Top 5 Flows", async () => {
     liveSummary("Sep 1, 2026 - Sep 30, 2026");
-    const outcome = await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.top_flows, sep);
+    const outcome = await prepareDashboardCaptureDocument(PLACED_ORDER_TOP_FLOWS, sep);
     expect(outcome.ok && "businessPerformance" in outcome).toBe(false);
   });
 });
@@ -972,7 +974,7 @@ describe("report period from any Klaviyo Home state, for any client", () => {
     klaviyoHome(alreadyOnOctober);
     expect(outcomeText(await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.overview, october))).toBe("ok");
     const steven = klaviyoHome(stevenDannLive);
-    expect(outcomeText(await prepareDashboardCaptureDocument(DASHBOARD_TARGETS.top_flows, october))).toBe("ok");
+    expect(outcomeText(await prepareDashboardCaptureDocument(PLACED_ORDER_TOP_FLOWS, october))).toBe("ok");
     expect(steven.timeFields()).toEqual(["Oct 01, 2026", "Oct 31, 2026"]);
   }, 60_000);
 });

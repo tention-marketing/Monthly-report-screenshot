@@ -181,11 +181,14 @@ describe("Tention toolbar activeTab setup", () => {
       const listener = messageListener.mock.calls[0]![0] as (message: unknown, sender: unknown, sendResponse: (response: unknown) => void) => boolean;
       const period = { startDate: "2026-07-01", endDate: "2026-07-31", previousStartDate: "2026-06-01", previousEndDate: "2026-06-30" };
       const response = vi.fn();
-      expect(listener({ type: "START_KLAVIYO_AUTO_CAPTURE", request: { reportId: "report-1", screenshotType, accountUrl: "https://www.klaviyo.com/dashboard", period } }, {}, response)).toBe(true);
+      expect(listener({ type: "START_KLAVIYO_AUTO_CAPTURE", request: { reportId: "report-1", screenshotType, accountUrl: "https://www.klaviyo.com/dashboard", period, conversionMetric: "Checkout Success" } }, {}, response)).toBe(true);
       // The shared period helper is loaded first, then exactly one adapter run.
       await vi.waitFor(() => expect(executeScript.mock.calls.filter(([details]) => (details as { func?: unknown }).func)).toHaveLength(1));
       expect(executeScript.mock.calls[0]![0]).toMatchObject({ target: { tabId: 7, frameIds: [0] }, files: ["injected/period-entry.js"] });
       expect(executeScript).toHaveBeenCalledWith(expect.objectContaining({ target: { tabId: 7, frameIds: [0] }, func: prepareDashboardCaptureDocument, args: [expect.objectContaining({ sectionKey: screenshotType === "overview" ? "executive_summary" : "top_flows" }), period] }));
+      // Top Flows receives the client's verified conversion metric from the request; the Executive Summary descriptor is unchanged.
+      const descriptor = (executeScript.mock.calls.find(([details]) => (details as { func?: unknown }).func)![0] as { args: [Record<string, unknown>] }).args[0];
+      if (screenshotType === "top_flows") expect(descriptor.expectedConversionMetric).toBe("Checkout Success"); else expect(descriptor).not.toHaveProperty("expectedConversionMetric");
       expect(executeScript).not.toHaveBeenCalledWith(expect.objectContaining({ func: prepareBusinessReviewCaptureDocument }));
       // Every attempt reloads the Home dashboard fresh, even when the tab already shows it.
       expect(chromeApi.tabs.update).toHaveBeenCalledWith(7, { url: "https://www.klaviyo.com/dashboard" });

@@ -21,6 +21,9 @@ describe("shared recovery policy", () => {
   it("never reads TOP_FLOWS_NON_QUALIFYING_ROW_IN_VIEW as VIEW_NOT_SELECTED (Windows run 7417360d): it is a card/row state with its known fingerprint", () => {
     expect(classifyFailure("TOP_FLOWS_NON_QUALIFYING_ROW_IN_VIEW")).toEqual({ category: "CARD_NOT_READY", permanent: false, knownFailure: "TOP_FLOWS_WINDOWS_LAYOUT" });
     expect(classifyFailure("TOP_FLOW_ROWS_NOT_FOUND").category).toBe("CARD_NOT_READY");
+    // The wrong (or no) conversion metric cannot be fixed by retrying the same page: fail once, never capture it.
+    expect(classifyFailure("TOP_FLOWS_CONVERSION_METRIC_MISMATCH")).toMatchObject({ category: "CONFIGURATION", permanent: true });
+    expect(classifyFailure("TOP_FLOWS_CONVERSION_METRIC_NOT_CONFIGURED")).toMatchObject({ category: "CONFIGURATION", permanent: true });
     // Viewport geometry stays a retryable layout problem, never a view-selection one.
     expect(classifyFailure("KLAVIYO_VIEWPORT_TOO_NARROW").category).toBe("LAYOUT_UNSTABLE");
   });

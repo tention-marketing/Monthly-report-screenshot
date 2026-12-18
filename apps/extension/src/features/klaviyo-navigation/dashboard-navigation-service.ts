@@ -8,7 +8,7 @@ import {
   isKlaviyoHomeDashboardUrl, type ActiveTabGrantFailureCode, type KlaviyoActiveTabGrantStore, verifyKlaviyoActiveTabGrant,
 } from "./active-tab-grant.js";
 import {
-  DASHBOARD_TARGETS, prepareDashboardCaptureDocument,
+  DASHBOARD_TARGETS, dashboardTargetFor, prepareDashboardCaptureDocument,
   type DashboardFailureCode, type DashboardScreenshotType, type DashboardTargetBounds,
 } from "./dashboard-capture.js";
 
@@ -19,7 +19,8 @@ export type DashboardPreparation =
   | { kind: "failed"; code: DashboardFailureCode | ActiveTabGrantFailureCode | "SCRIPT_RESULT_EMPTY" | "SCRIPT_RESULT_UNDEFINED" | "SCRIPT_RESULT_INVALID" | "SCRIPT_INJECTION_FAILED" | "PAGE_READY_TIMEOUT"; message: string; sourceTabId?: number; windowId?: number; diagnostics?: Record<string, unknown> };
 
 export interface DashboardCaptureNavigation {
-  prepare(screenshotType: DashboardScreenshotType, period: ReportPeriod, dashboardUrl?: string | null, recovery?: AttemptRecovery): Promise<DashboardPreparation>;
+  /** `conversionMetric`: the client's verified conversion metric label (Client Setup); Top Flows fails closed without it. */
+  prepare(screenshotType: DashboardScreenshotType, period: ReportPeriod, dashboardUrl?: string | null, recovery?: AttemptRecovery, conversionMetric?: string | null): Promise<DashboardPreparation>;
 }
 
 interface ChromeTab { id?: number; windowId?: number; url?: string; active?: boolean; status?: string }
@@ -40,7 +41,7 @@ export class ChromeKlaviyoDashboardCaptureNavigation implements DashboardCapture
     private readonly grantStore: KlaviyoActiveTabGrantStore = new ChromeSessionKlaviyoActiveTabGrantStore(),
   ) {}
 
-  async prepare(screenshotType: DashboardScreenshotType, period: ReportPeriod, dashboardUrl: string | null = null, recovery?: AttemptRecovery): Promise<DashboardPreparation> {
+  async prepare(screenshotType: DashboardScreenshotType, period: ReportPeriod, dashboardUrl: string | null = null, recovery?: AttemptRecovery, conversionMetric: string | null = null): Promise<DashboardPreparation> {
     const tabs = this.chromeApi?.tabs; const scripting = this.chromeApi?.scripting;
     if (!tabs || !scripting) return { kind: "failed", code: "DASHBOARD_NOT_FOUND", message: "Chrome dashboard automation is unavailable in this environment." };
     let injection: { tabId: number; urlBefore: string | null } | null = null;
@@ -66,7 +67,7 @@ export class ChromeKlaviyoDashboardCaptureNavigation implements DashboardCapture
       await injectPeriodEntry(scripting, grant.grant.grantedTabId);
       const results = await withTimeout(() => scripting.executeScript<unknown>({
         target: { tabId: grant.grant.grantedTabId, frameIds: [0] }, func: prepareDashboardCaptureDocument,
-        args: [DASHBOARD_TARGETS[screenshotType], { startDate: period.startDate, endDate: period.endDate, previousStartDate: period.previousStartDate, previousEndDate: period.previousEndDate }, ...(recoveryRequests(recovery, "extended-readiness") ? [6_000, 25_000] as const : [] as const)],
+        args: [dashboardTargetFor(screenshotType, { conversionMetric }), { startDate: period.startDate, endDate: period.endDate, previousStartDate: period.previousStartDate, previousEndDate: period.previousEndDate }, ...(recoveryRequests(recovery, "extended-readiness") ? [6_000, 25_000] as const : [] as const)],
       }), "preparing the Klaviyo dashboard target", Math.max(this.timeoutMs, 60_000));
       const main = results.find((result) => result.frameId === 0) ?? results[0];
       const describe = (found: InjectionResultLike | null) => injectionFailureDiagnostics({ section: screenshotType, scripting: scripting as never, tabs: tabs as never, tabId: grant.grant.grantedTabId, urlBefore: dashboard.url ?? null, results, main: found, cardAliases: [DASHBOARD_TARGETS[screenshotType].heading], failureStage: "SCRIPT_RESULT" });

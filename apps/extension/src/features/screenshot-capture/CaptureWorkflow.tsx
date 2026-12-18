@@ -377,6 +377,8 @@ function automationMessage(code: AutoCaptureFailureState["code"]): string {
     TOP_PERFORMING_FLOWS_NOT_FOUND: "Top performing flows could not be verified. Use Capture Manually.",
     TOP_FLOW_ROWS_NOT_FOUND: "Top performing flows did not show its table header and visible flow rows for the selected month. Use Capture Manually.",
     TOP_FLOWS_NO_DATA: "Klaviyo Home shows no usable rows in Top performing flows for the selected month. Nothing was captured.",
+    TOP_FLOWS_CONVERSION_METRIC_MISMATCH: "Top performing flows shows a different conversion metric than this client's verified metric. Select the client's metric in Klaviyo Home's Conversion metric control, or correct Client Setup. Nothing was captured.",
+    TOP_FLOWS_CONVERSION_METRIC_NOT_CONFIGURED: "This client's conversion metric is not configured in Client Setup, so Top performing flows cannot be verified. Nothing was captured.",
     TARGET_NOT_VISIBLE: "The verified dashboard target is not fully visible. Use Capture Manually.",
     TARGET_LAYOUT_NOT_STABLE: "The verified dashboard target did not stabilize. Use Capture Manually.",
     KLAVIYO_PAGE_ADAPTER_ERROR: "The Klaviyo dashboard helper failed. Use Capture Manually.",

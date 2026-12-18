@@ -16,8 +16,17 @@ describe("dashboard worker capture controller", () => {
     const controller = new DashboardAutoCaptureController(navigation, capture, store);
     await controller.start(request);
     await vi.waitFor(() => expect(store.state).toMatchObject({ stage: "review_ready", request: { screenshotType: "top_flows" }, sourceTabId: 7 }));
-    expect(navigation.prepare).toHaveBeenCalledWith("top_flows", request.period, request.accountUrl, undefined);
+    expect(navigation.prepare).toHaveBeenCalledWith("top_flows", request.period, request.accountUrl, undefined, null);
     expect(capture.captureVisibleTabFor).toHaveBeenCalledWith({ tabId: 7, windowId: 3 });
+  });
+
+  it("carries the client's verified conversion metric from the capture request into the Top Flows adapter", async () => {
+    const store = new Store();
+    const navigation: DashboardCaptureNavigation = { prepare: vi.fn().mockResolvedValue({ kind: "failed", code: "TOP_FLOWS_CONVERSION_METRIC_MISMATCH", message: "mismatch" }) };
+    const capture: CaptureService = { getActiveTab: vi.fn(), captureVisibleTab: vi.fn(), captureVisibleTabFor: vi.fn() };
+    await new DashboardAutoCaptureController(navigation, capture, store).start({ ...request, conversionMetric: "Checkout Success" });
+    await vi.waitFor(() => expect(store.state).toMatchObject({ stage: "failed", code: "TOP_FLOWS_CONVERSION_METRIC_MISMATCH" }));
+    expect(navigation.prepare).toHaveBeenCalledWith("top_flows", request.period, request.accountUrl, undefined, "Checkout Success");
   });
 
   it("does not revive the old Business Review flow target", async () => {
