@@ -50,24 +50,63 @@ interface Model {
   staleRowsWhileLoading?: boolean; neverSettles?: boolean;
   /** Campaign names Klaviyo keeps showing whatever the Status filter (a genuinely non-Sent row that will not go). */
   alwaysShown?: string[];
+  /** The report period this page is asked for (Weekly or Monthly) and how Klaviyo's date filter shows it. */
+  target?: CampaignsCaptureRequest; periodLabel?: string;
+  /** Non-campaign rows Klaviyo renders inside the rows container (before the named row, or at the end). */
+  structural?: Array<{ kind: StructuralKind; before?: string }>;
+  /** How the Status cell is marked up: plain text, a nested badge, or an icon whose accessible name is the status. */
+  statusMarkup?: "plain" | "nested" | "aria";
+  /** Campaign names Klaviyo renders with an empty Status cell (a real row whose status cannot be read). */
+  blankStatusFor?: string[];
+  /** Campaign names rendered as links, as Klaviyo does. */
+  nameAsLink?: boolean;
+  /** Alternate Klaviyo markup: a div-based [role=table] with [role=row]/[role=cell], not <table>. */
+  grid?: boolean;
+  /** Status chip that does not spell the selected value ("Status · 1"). */
+  chipShowsCount?: boolean;
+  /** Chrome zoom factor applied to every box (1 = 100%). */
+  zoom?: number;
+  /** The first click on the date control lands on a toolbar that Klaviyo then replaces (nothing opens). */
+  replacePeriodOnFirstClick?: boolean;
 }
+type StructuralKind = "spacer" | "skeleton" | "expansion" | "colspan-expansion" | "nested-expansion" | "filler";
+const structuralRow = (kind: StructuralKind, grid: boolean) => {
+  const cell = (inner = "", attrs = "") => grid ? `<div role="cell"${attrs}>${inner}</div>` : `<td${attrs}>${inner}</td>`;
+  const row = (inner: string, attrs = "") => grid ? `<div role="row"${attrs}>${inner}</div>` : `<tr${attrs}>${inner}</tr>`;
+  switch (kind) {
+    case "spacer": return row(cell("", ` colspan="9" style="height:24px"`), ` data-kind="spacer"`);
+    case "filler": return row(Array.from({ length: 9 }, () => cell()).join(""), ` data-kind="filler"`);
+    case "skeleton": return row(Array.from({ length: 9 }, () => cell(`<span class="bar"></span>`)).join(""), ` class="row skeleton"`);
+    case "expansion": return row([cell(), cell(), cell("SMS"), cell("Message 1 · 1 of 1 sent"), ...Array.from({ length: 5 }, () => cell())].join(""), ` aria-level="2" data-kind="expansion"`);
+    case "colspan-expansion": return row(cell("Message 1 · SMS · Sent to Engaged 30d", ` colspan="9"`), ` data-kind="colspan-expansion"`);
+    case "nested-expansion": return row(cell(`<table><tbody><tr><td>Message 1</td><td></td></tr></tbody></table>`, ` colspan="9"`), ` data-kind="nested-expansion"`);
+  }
+};
 let listeners = new AbortController();
 const rect = (left = 10, top = 20, width = 400, height = 40) => ({ x: left, y: top, width, height, left, top, right: left + width, bottom: top + height, toJSON: () => ({}) }) as DOMRect;
 
 function klaviyo(model: Model = {}) {
   const rows = model.rows ?? augustRows;
-  const state = { status: new Set<string>(model.savedStatus && model.savedStatus !== "All" ? [model.savedStatus] : []), month: SAVED_MONTH[model.savedMonth ?? "requested"], ignoredSentClicks: model.ignoredSentClicks ?? 0, ignoredMonthApplies: model.ignoredMonthApplies ?? 0, monthReverted: false, statusApplications: 0, monthApplications: 0 };
-  window.history.replaceState({}, "", `/omnicampaigns?appBarNav=true&startDate=${request.period.startDate}&endDate=${request.period.endDate}`);
+  const target = model.target ?? request; const periodLabel = model.periodLabel ?? AUGUST; const grid = Boolean(model.grid);
+  const savedMonths: Record<keyof typeof SAVED_MONTH, string> = { ...SAVED_MONTH, requested: periodLabel };
+  const state = { status: new Set<string>(model.savedStatus && model.savedStatus !== "All" ? [model.savedStatus] : []), month: savedMonths[model.savedMonth ?? "requested"], ignoredSentClicks: model.ignoredSentClicks ?? 0, ignoredMonthApplies: model.ignoredMonthApplies ?? 0, monthReverted: false, statusApplications: 0, monthApplications: 0, periodReplacements: 0 };
+  window.history.replaceState({}, "", `/omnicampaigns?appBarNav=true&startDate=${target.period.startDate}&endDate=${target.period.endDate}`);
   document.body.innerHTML = `<header><button aria-label="Account Menu">${model.account ?? "Acme Home"}</button></header><main></main>`;
   const main = document.querySelector("main")!;
-  const chipText = () => state.status.size ? `Status: ${[...state.status].join(", ")}` : "Status";
+  const chipText = () => state.status.size ? (model.chipShowsCount ? `Status · ${state.status.size}` : `Status: ${[...state.status].join(", ")}`) : "Status";
   const amount = (value: string) => Number(value.replace(/[^0-9.]/g, "")) || -1;
   const renderRows = (visibleStatuses: Set<string>) => {
-    const source = state.month === AUGUST ? rows : julyRows;
+    const source = state.month === periodLabel ? rows : julyRows;
     // Klaviyo's own Status filter groups SMS "N of N sent" under Sent (and a partial send under Sending).
     const group = (status: string) => { const counted = status.trim().match(/^(\d+) of (\d+) sent$/i); return counted ? (counted[1] === counted[2] ? "Sent" : "Sending") : /^sent$/i.test(status.trim()) ? "Sent" : status.trim(); };
     const shown = source.filter((row) => !visibleStatuses.size || visibleStatuses.has(group(row[1])) || (model.alwaysShown ?? []).includes(row[0])).sort((a, b) => amount(b[4]) - amount(a[4]));
-    document.querySelector("tbody")!.innerHTML = shown.map((cells) => `<tr>${cells.map((cell, index) => index === 3 ? `<td>${cell}</td><td>40%</td><td>2%</td>` : `<td>${cell}</td>`).join("")}</tr>`).join("");
+    const td = (inner: string) => grid ? `<div role="cell">${inner}</div>` : `<td>${inner}</td>`;
+    const statusCell = (row: Row) => (model.blankStatusFor ?? []).includes(row[0]) ? td("") : model.statusMarkup === "nested" ? td(`<div class="badge"><span><span>${row[1]}</span></span></div>`) : model.statusMarkup === "aria" ? td(`<span role="img" aria-label="${row[1]}"><svg></svg></span>`) : td(row[1]);
+    const campaignRow = (row: Row) => { const cells = row.map((cell, index) => index === 0 ? td(model.nameAsLink ? `<a href="/campaign/${encodeURIComponent(cell)}/reports">${cell}</a><div>Engaged 30d</div>` : cell) : index === 1 ? statusCell(row) : index === 3 ? `${td(cell)}${td("40%")}${td("2%")}` : td(cell)).join(""); return grid ? `<div role="row">${cells}</div>` : `<tr>${cells}</tr>`; };
+    const extra = model.structural ?? [];
+    const html = shown.flatMap((row) => [...extra.filter((item) => item.before === row[0]).map((item) => structuralRow(item.kind, grid)), campaignRow(row)]);
+    html.push(...extra.filter((item) => !item.before || !shown.some((row) => row[0] === item.before)).map((item) => structuralRow(item.kind, grid)));
+    document.getElementById("rows")!.innerHTML = html.join("");
   };
   const renderToolbar = () => {
     document.getElementById("toolbar")?.remove();
@@ -80,7 +119,9 @@ function klaviyo(model: Model = {}) {
       <div id="dialog" role="dialog" hidden><ul><li id="custom">Custom</li></ul><input aria-label="Start date" placeholder="MM/DD/YYYY" /><input aria-label="End date" placeholder="MM/DD/YYYY" /><button id="apply">Apply</button></div>
       <div id="status-menu" role="listbox" hidden>${["Draft", "Scheduled", "Sent", "Canceled"].map((status) => `<div role="option"${model.optionStateHidden ? "" : ` aria-selected="${state.status.has(status)}"`}>${status}</div>`).join("")}</div>
       <button aria-label="Conversion metric">Placed Order</button>
-      <table><thead><tr><th>Campaign</th><th>Status</th><th>Type</th><th>Send date</th><th>Open rate</th><th>Click rate</th><th aria-sort="descending">Placed Order</th></tr></thead><tbody></tbody></table>`);
+      ${grid
+    ? `<div role="table"><div role="rowgroup"><div role="row">${["Campaign", "Status", "Type", "Send date", "Open rate", "Click rate"].map((name) => `<div role="columnheader">${name}</div>`).join("")}<div role="columnheader" aria-sort="descending">Placed Order</div></div></div><div role="rowgroup" id="rows"></div></div>`
+    : `<table><thead><tr><th>Campaign</th><th>Status</th><th>Type</th><th>Send date</th><th>Open rate</th><th>Click rate</th><th aria-sort="descending">Placed Order</th></tr></thead><tbody id="rows"></tbody></table>`}`);
     renderToolbar();
     if (model.tableDelayMs === undefined) renderRows(state.status); else if (Number.isFinite(model.tableDelayMs)) window.setTimeout(() => renderRows(state.status), model.tableDelayMs);
     wire();
@@ -88,11 +129,18 @@ function klaviyo(model: Model = {}) {
   const menu = { removeAttribute: (_name: string) => document.getElementById("status-menu")?.removeAttribute("hidden") } as unknown as HTMLElement;
   const wire = () => {
     const dialog = document.getElementById("dialog")!;
-    document.getElementById("period")!.addEventListener("click", () => dialog.removeAttribute("hidden"));
+    let periodClicks = 0;
+    const wirePeriod = () => document.getElementById("period")!.addEventListener("click", () => {
+      periodClicks += 1;
+      // Klaviyo re-renders the toolbar under the click: the clicked node is detached and nothing opens.
+      if (model.replacePeriodOnFirstClick && periodClicks === 1) { const fresh = document.getElementById("period")!.cloneNode(true) as HTMLElement; document.getElementById("period")!.replaceWith(fresh); wirePeriod(); state.periodReplacements += 1; return; }
+      dialog.removeAttribute("hidden");
+    });
+    wirePeriod();
     document.getElementById("apply")!.addEventListener("click", () => {
       state.monthApplications += 1;
       if (state.ignoredMonthApplies > 0) { state.ignoredMonthApplies -= 1; dialog.setAttribute("hidden", ""); return; }
-      window.setTimeout(() => { state.month = AUGUST; document.getElementById("period")!.textContent = AUGUST; dialog.setAttribute("hidden", ""); renderRows(state.status); }, model.monthApplyDelayMs ?? 1_000);
+      window.setTimeout(() => { state.month = periodLabel; document.getElementById("period")!.textContent = periodLabel; dialog.setAttribute("hidden", ""); renderRows(state.status); }, model.monthApplyDelayMs ?? 1_000);
     });
     for (const option of Array.from(document.querySelectorAll("#status-menu [role=option]"))) option.addEventListener("click", () => {
       const name = option.textContent!;
@@ -110,7 +158,7 @@ function klaviyo(model: Model = {}) {
     element.setAttribute("hidden", "");
     if (!pending) return;
     state.status = pending; pending = null; state.statusApplications += 1;
-    const table = document.querySelector("table")!;
+    const table = document.querySelector("table,[role=table]")!;
     if (model.loadingMs || model.neverSettles) table.setAttribute("aria-busy", "true");
     if (model.chipBlankMs) { document.getElementById("toolbar")!.remove(); window.setTimeout(renderToolbar, model.chipBlankMs); }
     else if (model.replaceToolbar) renderToolbar();
@@ -122,16 +170,17 @@ function klaviyo(model: Model = {}) {
     }, model.statusRenderDelayMs ?? 300);
     if (model.loadingMs) window.setTimeout(() => table.removeAttribute("aria-busy"), Math.max(model.loadingMs, model.statusRenderDelayMs ?? 300));
   }, { signal: listeners.signal });
-  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) { return this.closest("[hidden]") ? rect(0, 0, 0, 0) : rect(); });
+  const zoom = model.zoom ?? 1;
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) { return this.closest("[hidden]") ? rect(0, 0, 0, 0) : rect(10 * zoom, 20 * zoom, 400 * zoom, 40 * zoom); });
   if (model.pageDelayMs) window.setTimeout(show, model.pageDelayMs); else show();
   return state;
 }
 
 /** Runs the adapter once (one Start), as Chrome injects it, letting simulated time pass. Klaviyo's own timers are simulated too. */
-async function runOnce(budgetMs = CAMPAIGNS_ADAPTER_BUDGET_MS + 20_000): Promise<CampaignsAdapterResult> {
+async function runOnce(budgetMs = CAMPAIGNS_ADAPTER_BUDGET_MS + 20_000, target: CampaignsCaptureRequest = request, adapter: typeof prepareCampaignsCaptureDocument = prepareCampaignsCaptureDocument): Promise<CampaignsAdapterResult> {
   try {
-    const injected = new Function("request", `return (${prepareCampaignsCaptureDocument.toString()})(request);`) as typeof prepareCampaignsCaptureDocument;
-    const result = injected(request);
+    const injected = new Function("request", `return (${adapter.toString()})(request);`) as typeof prepareCampaignsCaptureDocument;
+    const result = injected(target);
     await vi.advanceTimersByTimeAsync(budgetMs);
     return await result;
   } finally { vi.useRealTimers(); }
@@ -363,6 +412,147 @@ describe("Email \"Sent\" + SMS \"N of N sent\" rows under Status = Sent (live ta
   it("17. a wrong account still fails at once with mixed Email + SMS rows", async () => {
     klaviyo({ rows: liveEmailSmsRows, savedStatus: "Sent", account: "Other Brand" });
     expect(await runOnce()).toMatchObject({ ok: false, code: "CAMPAIGNS_ACCOUNT_UNPROVEN" });
+  });
+});
+
+/**
+ * Live 2026-12-18: two Weekly accounts, Klaviyo visibly on the week, Status = Sent, Placed Order, every row "Sent" or
+ * "1 of 1 sent" — yet 5/5 attempts failed TOP_CAMPAIGNS_STATUS_FILTER_NOT_APPLIED (TABLE_NOT_RERENDERED; non-Sent
+ * statuses: ""). The old reader took EVERY visible row with a cell as a campaign and read `cells[statusIndex] ?? ""`,
+ * so a row without campaign identity read "". These fixtures are the two live tables (generic names, no client
+ * logic) plus the non-campaign rows Klaviyo can render among them.
+ */
+const WEEK_A: CampaignsCaptureRequest = { ...request, period: { startDate: "2026-12-09", endDate: "2026-12-15" } };
+const WEEK_B: CampaignsCaptureRequest = { ...request, period: { startDate: "2026-12-10", endDate: "2026-12-16" } };
+const weekARows: Row[] = [
+  ["Christmas Cutoff SMS (12/15)", "1 of 1 sent", "SMS", "Dec 15, 2026 10:00 AM", "$412.30"],
+  ["Christmas Cutoff Email (12/15)", "1 of 1 sent", "Email", "Dec 15, 2026 8:00 AM", "$1,204.10"],
+  ["Holiday Promo 3 (12/11)", "Sent", "Email", "Dec 11, 2026 9:00 AM", "$860.00"],
+  ["Holiday Promo 2 (12/9)", "Sent", "Email", "Dec 9, 2026 9:00 AM", "$530.75"],
+];
+const weekBRows: Row[] = [
+  ["Last Ship Day SMS", "1 of 1 sent", "SMS", "Dec 16, 2026 11:00 AM", "$2,310.00"],
+  ["Gift Card Reminder", "1 of 1 sent", "SMS", "Dec 14, 2026 6:00 PM", "$1,120.40"],
+  ["Restock Alert", "1 of 1 sent", "Email", "Dec 12, 2026 9:00 AM", "$980.00"],
+  ["Holiday Gift Guide", "Sent", "Email", "Dec 10, 2026 9:00 AM", "$455.25"],
+  ["Weekend Flash", "1 of 1 sent", "SMS", "Dec 13, 2026 10:00 AM", "$140.00"],
+];
+const WEEK_A_MODEL: Model = { target: WEEK_A, periodLabel: "Dec 9-15, 2026", rows: weekARows, savedStatus: "Sent", chipShowsCount: true, nameAsLink: true, zoom: 0.5,
+  structural: [{ kind: "expansion", before: "Christmas Cutoff Email (12/15)" }, { kind: "colspan-expansion", before: "Holiday Promo 3 (12/11)" }, { kind: "filler" }] };
+const WEEK_B_MODEL: Model = { target: WEEK_B, periodLabel: "Dec 10-16, 2026", rows: weekBRows, savedStatus: "Sent", chipShowsCount: true, nameAsLink: true, zoom: 0.5,
+  structural: [{ kind: "spacer", before: "Last Ship Day SMS" }, { kind: "filler" }] };
+const names = (outcome: CampaignsAdapterResult) => outcome.ok ? outcome.evidence.rows.map((row) => row.name) : describeOutcome(outcome);
+const byRevenue = (rows: Row[]) => [...rows].sort((a, b) => Number(b[4].replace(/[^0-9.]/g, "")) - Number(a[4].replace(/[^0-9.]/g, ""))).map((row) => row[0]).slice(0, TOP_CAMPAIGN_ROW_COUNT);
+const rowDiagnostics = (outcome: CampaignsAdapterResult) => readiness(outcome).rowDiagnostics as Array<Record<string, unknown>>;
+const resetPage = () => { listeners.abort(); listeners = new AbortController(); vi.restoreAllMocks(); document.body.innerHTML = ""; vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "requestAnimationFrame"] }); };
+
+describe("Top Campaigns shared row parser: real campaign rows + semantic Status (Weekly and Monthly)", () => {
+  it("19 / FIXTURE A. Weekly Dec 9-15 — SMS + Email \"1 of 1 sent\" and Email \"Sent\", with non-campaign rows — PASS on one run", async () => {
+    const page = klaviyo(WEEK_A_MODEL);
+    const outcome = await runOnce(undefined, WEEK_A);
+    expect(names(outcome)).toEqual(byRevenue(weekARows));
+    expect(page.statusApplications).toBe(0);
+    expect(outcome.ok && outcome.evidence.rows.map((row) => [row.type, row.status])).toEqual([["Email", "Sent"], ["Email", "Sent"], ["Email", "Sent"], ["SMS", "Sent"]]);
+    expect(outcome.ok && outcome.observedPeriod).toEqual(WEEK_A.period);
+    expect(readiness(outcome)).toMatchObject({ rowCount: 4, rejectedRows: [], structuralRowCount: 3 });
+    // Per-row proof for Copy Diagnostics: every real row's raw status and where it came from; structural rows named as such.
+    expect(rowDiagnostics(outcome).filter((row) => row.realCampaignRow).map((row) => [row.campaignName, row.rawStatus, row.statusSource])).toEqual([
+      ["Christmas Cutoff Email (12/15)", "1 of 1 sent", "visible-text"], ["Holiday Promo 3 (12/11)", "Sent", "visible-text"], ["Holiday Promo 2 (12/9)", "Sent", "visible-text"], ["Christmas Cutoff SMS (12/15)", "1 of 1 sent", "visible-text"]]);
+    expect(rowDiagnostics(outcome).filter((row) => !row.realCampaignRow).map((row) => row.structuralReason)).toEqual(["expansion-child", "spanning-cell", "no-campaign-identity"]);
+  });
+
+  it("19 / FIXTURE B. Weekly Dec 10-16 — several \"1 of 1 sent\" rows with spacer and filler rows — PASS on one run", async () => {
+    klaviyo(WEEK_B_MODEL);
+    const outcome = await runOnce(undefined, WEEK_B);
+    expect(names(outcome)).toEqual(byRevenue(weekBRows));
+    expect(readiness(outcome)).toMatchObject({ rowCount: 5, rejectedRows: [] });
+  });
+
+  it("1–4. Sent, 1 of 1 sent, 2 of 2 sent and a mixed table are all fully Sent", async () => {
+    klaviyo({ target: WEEK_A, periodLabel: "Dec 9-15, 2026", savedStatus: "Sent", rows: [["Email", "Sent", "Email", "Dec 10, 2026 9:00 AM", "$300.00"], ["One SMS", "1 of 1 sent", "SMS", "Dec 11, 2026 9:00 AM", "$200.00"], ["Two SMS", "2 of 2 sent", "SMS", "Dec 12, 2026 9:00 AM", "$100.00"]] });
+    const outcome = await runOnce(undefined, WEEK_A);
+    expect(names(outcome)).toEqual(["Email", "One SMS", "Two SMS"]);
+  });
+
+  it("5. a status nested inside badge spans is read from its nested visible text", async () => {
+    klaviyo({ rows: liveEmailSmsRows, savedStatus: "Sent", statusMarkup: "nested" });
+    const outcome = await runOnce();
+    expect(names(outcome)).toEqual(LIVE_TOP5);
+  });
+
+  it("6. an icon-only status is read from its accessible name", async () => {
+    klaviyo({ rows: liveEmailSmsRows, savedStatus: "Sent", statusMarkup: "aria" });
+    const outcome = await runOnce();
+    expect(names(outcome)).toEqual(LIVE_TOP5);
+    expect(rowDiagnostics(outcome).every((row) => row.statusSource === "accessible-name")).toBe(true);
+  });
+
+  it("7. alternate Klaviyo markup ([role=table] / [role=row] / [role=cell]) with structural rows", async () => {
+    klaviyo({ ...WEEK_A_MODEL, grid: true });
+    const outcome = await runOnce(undefined, WEEK_A);
+    expect(names(outcome)).toEqual(byRevenue(weekARows));
+  });
+
+  it("8–10. spacer, filler, skeleton, expansion-child and spanning rows are ignored, never validated as campaigns", async () => {
+    for (const kind of ["spacer", "filler", "skeleton", "expansion", "colspan-expansion", "nested-expansion"] as const) {
+      klaviyo({ rows: liveEmailSmsRows, savedStatus: "Sent", structural: [{ kind, before: "Cyber Week Preview" }, { kind }] });
+      const outcome = await runOnce();
+      expect(names(outcome), kind).toEqual(LIVE_TOP5);
+      expect(readiness(outcome).rejectedRows, kind).toEqual([]);
+      resetPage();
+    }
+  });
+
+  it("11. a REAL campaign row whose status cannot be read still blocks — naming the campaign, rawStatus \"\" and statusSource none", async () => {
+    klaviyo({ ...WEEK_A_MODEL, blankStatusFor: ["Holiday Promo 3 (12/11)"] });
+    const outcome = await runOnce(undefined, WEEK_A);
+    expect(outcome).toMatchObject({ ok: false, code: "TOP_CAMPAIGNS_STATUS_FILTER_NOT_APPLIED", diagnostics: { topCampaigns: { rejectedRows: [{ campaign: "Holiday Promo 3 (12/11)", rawStatus: "", statusSource: "none", normalizedStatus: "UNKNOWN" }] } } });
+    expect(outcome.ok ? "" : outcome.message).toContain('campaignName: Holiday Promo 3 (12/11), rawStatus: "", statusSource: none');
+  });
+
+  it("12–16. Draft, Scheduled, Cancelled, 0 of 1 sent and 1 of 2 sent real rows still fail", async () => {
+    for (const [status, normalized] of [["Draft", "DRAFT"], ["Scheduled", "SCHEDULED"], ["Cancelled", "CANCELLED"], ["0 of 1 sent", "PARTIALLY_SENT"], ["1 of 2 sent", "PARTIALLY_SENT"]] as const) {
+      klaviyo({ ...WEEK_A_MODEL, rows: [...weekARows, ["Stray", status, "SMS", "Dec 12, 2026 9:00 AM", "$9,999.00"]], alwaysShown: ["Stray"] });
+      const outcome = await runOnce(undefined, WEEK_A);
+      expect(outcome, status).toMatchObject({ ok: false, code: "TOP_CAMPAIGNS_STATUS_FILTER_NOT_APPLIED", diagnostics: { topCampaigns: { rejectedRows: [{ campaign: "Stray", rawStatus: status, normalizedStatus: normalized }] } } });
+      resetPage();
+    }
+  });
+
+  it("17. Sent re-render replaces every row (and the structural rows) — the fresh table is read, never a stale row", async () => {
+    const page = klaviyo({ ...WEEK_A_MODEL, savedStatus: "All", chipShowsCount: false, rows: [...weekARows, ["Old Draft", "Draft", "Email", "", "—"]], statusRenderDelayMs: 4_000, loadingMs: 4_000, structural: [{ kind: "skeleton" }, { kind: "expansion", before: "Christmas Cutoff Email (12/15)" }] });
+    const outcome = await runOnce(undefined, WEEK_A);
+    expect(names(outcome)).toEqual(byRevenue(weekARows));
+    expect(page.statusApplications).toBe(1);
+  });
+
+  it("18. the date control is replaced by a toolbar re-render under the first click — re-queried and the exact week still proven", async () => {
+    const page = klaviyo({ ...WEEK_B_MODEL, savedMonth: "july", replacePeriodOnFirstClick: true });
+    const outcome = await runOnce(undefined, WEEK_B);
+    expect(names(outcome)).toEqual(byRevenue(weekBRows));
+    expect(page.periodReplacements).toBe(1);
+    expect(page.monthApplications).toBe(1);
+    expect(document.getElementById("period")).toHaveTextContent("Dec 10-16, 2026");
+  });
+
+  it("20. Monthly regression: the August table with structural rows ranks the same Top 5, and a non-Sent row still blocks", async () => {
+    const page = klaviyo({ structural: [{ kind: "spacer", before: "Summer Clearance" }, { kind: "filler" }] });
+    const monthly = await runOnce();
+    expect(names(monthly)).toEqual(TOP5);
+    expect(page.statusApplications).toBe(1);
+    expect(monthly.ok && monthly.observedPeriod).toEqual(request.period);
+    resetPage();
+    klaviyo({ rows: [...augustRows], savedStatus: "Sent", alwaysShown: ["Recliner promo"], structural: [{ kind: "filler" }] });
+    expect(await runOnce()).toMatchObject({ ok: false, code: "TOP_CAMPAIGNS_STATUS_FILTER_NOT_APPLIED", diagnostics: { topCampaigns: { rejectedRows: [{ campaign: "Recliner promo", rawStatus: "Canceled" }] } } });
+  });
+
+  it("21–22. Chrome zoom 50%, 67%, 80%, 90% and 100% read the same rows and statuses", async () => {
+    for (const zoom of [0.5, 0.67, 0.8, 0.9, 1]) {
+      klaviyo({ ...WEEK_A_MODEL, zoom });
+      const outcome = await runOnce(undefined, WEEK_A);
+      expect(names(outcome), `zoom ${zoom}`).toEqual(byRevenue(weekARows));
+      resetPage();
+    }
   });
 });
 

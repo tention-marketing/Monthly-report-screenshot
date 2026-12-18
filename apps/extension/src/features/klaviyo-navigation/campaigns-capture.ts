@@ -392,13 +392,24 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
           provenPeriod();
           return failure(code, message, { ...readinessDiagnostics(), controls: visibleControlLabels(), date: { ...date, dateControlTextAfter: control ? text(control).slice(0, 120) : null, observedUrl: location.href, popovers: popovers().map((node) => label(node).slice(0, 300)).slice(0, 3) } });
         };
-        periodControl = await waitUntil(dateFilter, 10_000);
-        if (!periodControl) return dateFailure("CAMPAIGNS_DATE_CONTROL_NOT_FOUND", "The Campaigns date-range control was not uniquely available.");
-        date.dateControlFound = true; date.dateControlTextBefore = text(periodControl).slice(0, 120);
-        const rowsBefore = rowSignature();
-        (periodControl as HTMLElement).click();
-        const opened = await waitUntil(() => popovers().length > 0 || Boolean(Array.from(document.querySelectorAll("[role=option],[role=menuitem],[role=menuitemradio],[role=radio],button,li")).filter(visible).find((node) => /^custom\b/i.test(text(node)))), 5_000);
-        date.dateDialogOpened = Boolean(opened);
+        // Klaviyo can replace the Campaigns toolbar (and with it the date control) while the page re-renders after a
+        // filter change, so a click can land on a detached node and open nothing. The control is re-queried from the
+        // live page for every click — never reused — and the click is retried (bounded) until the picker visibly opens.
+        const pickerOpen = () => popovers().length > 0 || Boolean(Array.from(document.querySelectorAll("[role=option],[role=menuitem],[role=menuitemradio],[role=radio],button,li")).filter(visible).find((node) => /^custom\b/i.test(text(node))));
+        let opened = false; let openAttempts = 0; let rowsBefore = "";
+        const openDetails: Array<Record<string, unknown>> = []; date.openAttempts = openDetails;
+        while (!opened && openAttempts < 3) {
+          const control = await waitUntil(dateFilter, openAttempts === 0 ? 10_000 : 5_000);
+          if (!control) break;
+          openAttempts += 1; periodControl = control;
+          if (openAttempts === 1) { date.dateControlFound = true; date.dateControlTextBefore = text(control).slice(0, 120); }
+          rowsBefore = rowSignature();
+          (control as HTMLElement).click();
+          opened = Boolean(await waitUntil(pickerOpen, 4_000));
+          openDetails.push({ attempt: openAttempts, opened, controlStillAttached: control.isConnected });
+        }
+        if (!openAttempts) return dateFailure("CAMPAIGNS_DATE_CONTROL_NOT_FOUND", "The Campaigns date-range control was not uniquely available.");
+        date.dateDialogOpened = opened;
         if (!opened) return dateFailure("CAMPAIGNS_DATE_CONTROL_NOT_FOUND", "Clicking the Campaigns date-range control did not open its picker.");
         const custom = await waitUntil(() => Array.from(document.querySelectorAll("[role=option],[role=menuitem],[role=menuitemradio],[role=radio],button,[role=button],li,label")).filter(visible).find((node) => /^custom\b/i.test(text(node))) as HTMLElement | undefined, 3_000);
         if (custom) { custom.click(); await nextFrames(); }
@@ -499,10 +510,71 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
         return failure("CAMPAIGNS_PAGE_NOT_READY", table ? "The Campaigns table showed a Placed Order column but no rendered campaign rows." : "The Campaigns table does not expose a Placed Order column.", { ...readinessDiagnostics(), headers: table?.headers ?? [], rowCount: table ? table.table.querySelectorAll("tbody tr,[role=row]").length : 0, rowLayout });
       }
       if ([readyTable.indexes.name, readyTable.indexes.status, readyTable.indexes.type, readyTable.indexes.revenue].some((index) => index < 0)) return failure("CAMPAIGNS_PAGE_NOT_READY", "The Campaigns table is missing required campaign, type, status, or Placed Order columns.", { headers: readyTable.headers });
-      const cellsOf = (row: Element) => Array.from(row.querySelectorAll("td,[role=gridcell],[role=cell]")).filter(visible).map(text);
+      // A row's OWN cells: a cell inside a nested row (an expansion/child row rendered inside its parent) is not one of them.
+      const cellNodesOf = (row: Element) => Array.from(row.querySelectorAll("td,[role=gridcell],[role=cell]")).filter((cell) => cell.parentElement?.closest("tr,[role=row]") === row && visible(cell));
+      const cellsOf = (row: Element) => cellNodesOf(row).map(text);
       const isDataRow = (row: Element) => !row.querySelector("th,[role=columnheader]") && cellsOf(row).length > 0;
       const dataRows = (table: Element) => renderedRows(table).filter(isDataRow);
       const tableSignature = () => { const table = resolveTable(); return table ? JSON.stringify(dataRows(table.table).map(cellsOf)) : ""; };
+      // ---- One shared campaign-row reader (Monthly and Weekly alike) ------------------------------------------------
+      // Live 2026-12-18 (two Weekly accounts, 50% zoom): the table was visibly Sent-only, yet the Status check failed
+      // with `non-Sent statuses: ""`. Every visible <tr>/[role=row] with any cell was treated as a campaign and read
+      // `cells[statusIndex] ?? ""`, so a row with no campaign identity (spacer/filler, skeleton, expansion child,
+      // single spanning cell) read status "" — while ranking had always dropped those nameless rows. A row counts as a
+      // campaign only with campaign identity (a campaign name in the Campaign column); its status is resolved by meaning
+      // (visible text → nested text → accessible name → the cell under the Status header → one unambiguous status
+      // line in the row text), never by a fixed span structure. A REAL row whose status cannot be read stays "" with
+      // statusSource "none" and still fails the Sent check.
+      const STATUS_VALUE = /^(?:sent|draft|scheduled|cancell?ed|sending|paused|adding recipients|smart sending|preparing to send|\d+ of \d+ sent)$/i;
+      const cleanStatus = (value: string | null | undefined) => normalize((value ?? "").normalize("NFKC"));
+      const nameOfCell = (cell: Element | undefined) => { if (!cell) return ""; const link = cell.querySelector("a,[role=link]"); return link && text(link) ? text(link) : (((cell as HTMLElement).innerText || cell.textContent || "").split("\n").map(normalize).find(Boolean) ?? ""); };
+      type StatusSource = "visible-text" | "nested-text" | "accessible-name" | "status-column" | "row-text" | "none";
+      const statusFromCell = (cell: Element | undefined, source: StatusSource = "visible-text"): { raw: string; source: StatusSource } | null => {
+        if (!cell) return null;
+        const own = cleanStatus(text(cell));
+        if (own) return { raw: own, source };
+        const nested = Array.from(cell.querySelectorAll("*")).filter(visible).map((node) => cleanStatus(text(node))).find(Boolean);
+        if (nested) return { raw: nested, source: source === "visible-text" ? "nested-text" : source };
+        const named = [cell, ...Array.from(cell.querySelectorAll("[aria-label],[title]"))].map((node) => cleanStatus(node.getAttribute("aria-label") || node.getAttribute("title"))).find((value) => STATUS_VALUE.test(value));
+        return named ? { raw: named, source: source === "visible-text" ? "accessible-name" : source } : null;
+      };
+      type ResolvedTable = NonNullable<ReturnType<typeof resolveTable>>;
+      interface CampaignRowRead { row: Element; realCampaignRow: boolean; structuralReason: string | null; campaignName: string; campaignType: string | null; rawStatus: string; statusSource: StatusSource; cells: Element[] }
+      const readCampaignRow = (row: Element, table: ResolvedTable): CampaignRowRead => {
+        const cells = cellNodesOf(row);
+        const { indexes } = table;
+        const typeCell = cells[indexes.type];
+        const channel = typeCell ? campaignChannel([text(typeCell), ...Array.from(typeCell.querySelectorAll("[aria-label],[title],[data-testid],[data-icon],svg title,img[alt]")).flatMap((node) => node.tagName.toLowerCase() === "title" ? [node.textContent] : [node.getAttribute("aria-label"), node.getAttribute("title"), node.getAttribute("data-testid"), node.getAttribute("data-icon"), node.getAttribute("alt")])]) : null;
+        const campaignName = cells.length ? nameOfCell(cells[indexes.name]) : "";
+        const level = Number(row.getAttribute("aria-level") ?? "1");
+        const structuralReason = row.querySelector("th,[role=columnheader]") ? "header-row"
+          : !cells.length ? "no-cells"
+          : /\b(?:skeleton|shimmer|placeholder)\b/i.test(`${row.getAttribute("class") ?? ""} ${row.getAttribute("data-testid") ?? ""}`) ? "loading-placeholder"
+          : Number.isFinite(level) && level > 1 ? "expansion-child"
+          : cells.length * 2 < table.headers.length ? "spanning-cell"
+          : !campaignName ? "no-campaign-identity"
+          : null;
+        let status = statusFromCell(cells[indexes.status]);
+        if (!status && !structuralReason) {
+          // The cell under the Status header (geometry, not index): a row whose cells do not line up with the headers.
+          const header = Array.from(table.table.querySelectorAll("thead th,[role=columnheader]")).filter(visible).find((node) => /^status$/i.test(text(node)));
+          if (header) {
+            const box = boxOf(header);
+            const under = cells.filter((cell) => { const cellBox = boxOf(cell); const center = cellBox.left + cellBox.width / 2; return center >= box.left && center <= box.right; });
+            if (under.length === 1) status = statusFromCell(under[0], "status-column");
+          }
+          // Guarded row text: exactly one distinct line of the row that is itself a status value.
+          if (!status) {
+            const lines = [...new Set(((row as HTMLElement).innerText || "").split("\n").map(cleanStatus).filter((line) => STATUS_VALUE.test(line)))];
+            if (lines.length === 1) status = { raw: lines[0]!, source: "row-text" };
+          }
+        }
+        return { row, realCampaignRow: !structuralReason, structuralReason, campaignName, campaignType: channel ? channel.toLocaleLowerCase() : null, rawStatus: (status?.raw ?? "").slice(0, 40), statusSource: status?.source ?? "none", cells };
+      };
+      /** Every rendered row, read once from the live table (re-queried by the caller: no element is reused across reads). */
+      const readTableRows = (table: ResolvedTable) => renderedRows(table.table).map((row) => readCampaignRow(row, table));
+      const campaignRowsOf = (table: ResolvedTable) => readTableRows(table).filter((read) => read.realCampaignRow);
+      const rowDiagnostic = (read: CampaignRowRead) => ({ campaignName: read.campaignName.slice(0, 60), campaignType: read.campaignType, rawStatus: read.rawStatus, statusSource: read.statusSource, normalizedStatus: classifyCampaignStatus(read.rawStatus), realCampaignRow: read.realCampaignRow, structuralReason: read.structuralReason, cellCount: read.cells.length, rowText: text(read.row).slice(0, 120) });
       // Status filter: Klaviyo's own Status filter is set to Sent only, so Canceled/Draft/Scheduled campaigns are
       // removed from the table itself — never merely skipped while they stay visible between ranked rows. Nothing
       // about the menu's markup is assumed: the chip is found by its visible text or accessible name, a menu counts
@@ -510,7 +582,7 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
       // re-rendered rows must prove Sent-only. Every step is recorded so a failure says exactly where it stopped.
       const STATUS_NAMES = /^(?:sent|draft|scheduled|cancell?ed|sending|paused|adding recipients|smart sending|preparing to send)$/i;
       const outsideTable = (node: Element) => !node.closest("table,thead,tbody,[role=grid],[role=table],[role=row],[role=columnheader],[role=gridcell],[role=cell]");
-      const statuses = () => { const table = resolveTable(); return table ? dataRows(table.table).map((row) => cellsOf(row)[table.indexes.status] ?? "") : []; };
+      const statuses = () => { const table = resolveTable(); return table ? campaignRowsOf(table).map((read) => read.rawStatus) : []; };
       // Rows are Sent-only when every Status cell classifies as SENT ("Sent" for Email, "N of N sent" for SMS).
       const isSentStatus = (value: string) => classifyCampaignStatus(value) === "SENT";
       const onlySent = () => { const values = statuses(); return values.length > 0 && values.every(isSentStatus); };
@@ -518,21 +590,20 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
       const rowStatusEvidence = () => {
         const table = resolveTable();
         const representative: Array<{ campaignType: string | null; rawStatus: string; normalizedStatus: CampaignStatusClass }> = [];
-        const rejectedRows: Array<{ campaign: string; campaignType: string | null; rawStatus: string; normalizedStatus: CampaignStatusClass }> = [];
-        if (!table) return { representative, rejectedRows };
-        const seen = new Set<string>();
-        for (const row of dataRows(table.table)) {
-          const cells = Array.from(row.querySelectorAll("td,[role=gridcell],[role=cell]")).filter(visible);
-          const typeCell = cells[table.indexes.type];
-          const channel = typeCell ? campaignChannel([text(typeCell), ...Array.from(typeCell.querySelectorAll("[aria-label],[title],svg title,img[alt]")).flatMap((node) => node.tagName.toLowerCase() === "title" ? [node.textContent] : [node.getAttribute("aria-label"), node.getAttribute("title"), node.getAttribute("alt")])]) : null;
-          const campaignType = channel ? channel.toLocaleLowerCase() : null;
-          const rawStatus = (cells[table.indexes.status] ? text(cells[table.indexes.status]!) : "").slice(0, 40);
+        const rejectedRows: Array<{ campaign: string; campaignType: string | null; rawStatus: string; statusSource: StatusSource; normalizedStatus: CampaignStatusClass }> = [];
+        const rowDiagnostics: Array<ReturnType<typeof rowDiagnostic>> = [];
+        if (!table) return { representative, rejectedRows, rowDiagnostics, structuralRowCount: 0 };
+        const seen = new Set<string>(); let structuralRowCount = 0;
+        for (const read of readTableRows(table)) {
+          if (rowDiagnostics.length < 15) rowDiagnostics.push(rowDiagnostic(read));
+          if (!read.realCampaignRow) { structuralRowCount += 1; continue; }
+          const { campaignType, rawStatus } = read;
           const normalizedStatus = classifyCampaignStatus(rawStatus);
           const signature = `${campaignType}|${rawStatus}`;
           if (!seen.has(signature) && representative.length < 8) { seen.add(signature); representative.push({ campaignType, rawStatus, normalizedStatus }); }
-          if (normalizedStatus !== "SENT" && rejectedRows.length < 10) rejectedRows.push({ campaign: (cells[table.indexes.name] ? text(cells[table.indexes.name]!) : "").split(" ").slice(0, 8).join(" ").slice(0, 60), campaignType, rawStatus, normalizedStatus });
+          if (normalizedStatus !== "SENT" && rejectedRows.length < 10) rejectedRows.push({ campaign: read.campaignName.split(" ").slice(0, 8).join(" ").slice(0, 60), campaignType, rawStatus, statusSource: read.statusSource, normalizedStatus });
         }
-        return { representative, rejectedRows };
+        return { representative, rejectedRows, rowDiagnostics, structuralRowCount };
       };
       const clickable = (node: Element) => (node.closest("button,[role=button],[role=combobox],[aria-haspopup],a,[tabindex]") ?? node) as HTMLElement;
       const statusControl = (): HTMLElement | undefined => {
@@ -585,8 +656,8 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
       readinessSnapshot = () => {
         const chip = statusControl(); const table = resolveTable();
         const evidence = rowStatusEvidence();
-        return { ...periodSnapshot(), observedStatus: chip ? text(chip).slice(0, 60) : null, observedStatusFilter: chip ? text(chip).slice(0, 60) : null, tableReady: Boolean(table && renderedRows(table.table).length), tableStable: (statusFilter.tableStable as boolean | undefined) ?? null, rowCount: table ? dataRows(table.table).length : 0,
-          filterApplyAttempts: applications.length, settleDurationMs: (statusFilter.settleDurationMs as number | undefined) ?? null, rowStatuses: [...new Set(statuses())].slice(0, 6), rowStatusEvidence: evidence.representative, rejectedRows: evidence.rejectedRows };
+        return { ...periodSnapshot(), observedStatus: chip ? text(chip).slice(0, 60) : null, observedStatusFilter: chip ? text(chip).slice(0, 60) : null, tableReady: Boolean(table && renderedRows(table.table).length), tableStable: (statusFilter.tableStable as boolean | undefined) ?? null, rowCount: table ? campaignRowsOf(table).length : 0, renderedRowCount: table ? renderedRows(table.table).length : 0,
+          filterApplyAttempts: applications.length, settleDurationMs: (statusFilter.settleDurationMs as number | undefined) ?? null, rowStatuses: [...new Set(statuses())].slice(0, 6), rowStatusEvidence: evidence.representative, rejectedRows: evidence.rejectedRows, structuralRowCount: evidence.structuralRowCount, rowDiagnostics: evidence.rowDiagnostics };
       };
       const SETTLE_QUIET_MS = 2_000; const MAX_STATUS_APPLICATIONS = 3; const NO_DATA_QUIET_MS = 8_000; const CHIP_MISSING_MAX_MS = 8_000;
       const chipNamesSent = (value: string | null) => Boolean(value && /\bsent\b/i.test(value) && !/\b(?:draft|scheduled|cancell?ed)\b/i.test(value));
@@ -735,7 +806,7 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
             if (values.length === 0 && !busy && (chipNamesSent(chipText) || menuProvedSentOnly)) { failureReason = "NO_SENT_CAMPAIGNS"; return { failure: statusFailure("TOP_CAMPAIGNS_NO_DATA", "No Sent campaigns exist for the selected report month.") }; }
             return { failure: statusFailure("TOP_CAMPAIGNS_STATUS_FILTER_NOT_APPLIED", rowsSentOnly
               ? "The rows read Sent-only, but the Status filter itself did not show a Sent-only selection."
-              : `The Campaigns table did not settle to Sent campaigns only after the Status filter was applied (${failureReason}; non-Sent statuses: ${[...new Set(rowStatusEvidence().rejectedRows.map((row) => `"${row.rawStatus}"`))].join(", ") || "none"}).`) };
+              : (() => { const rejected = rowStatusEvidence().rejectedRows; return `The Campaigns table did not settle to Sent campaigns only after the Status filter was applied (${failureReason}; non-Sent statuses: ${[...new Set(rejected.map((row) => `"${row.rawStatus}"`))].join(", ") || "none"}; rows: ${rejected.slice(0, 5).map((row) => `campaignName: ${row.campaign || "(none)"}, rawStatus: "${row.rawStatus}", statusSource: ${row.statusSource}`).join(" | ") || "none"}).`; })()) };
           }
           await pause(300);
         }
@@ -794,17 +865,16 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
       const readRows = () => {
         const table = resolveTable();
         if (!table) return null;
-        const rowElements = Array.from(table.table.querySelectorAll("tbody tr,[role=row]")).filter(visible);
+        const rowElements = renderedRows(table.table);
         const { indexes } = table;
-        // The name is the campaign link (the cell also lists audiences and hidden actions); an icon-only Type cell is
-        // read from its visible text or its icons' semantic metadata, and stays null when nothing proves the channel.
-        const nameOf = (cell: Element | undefined) => { if (!cell) return ""; const link = cell.querySelector("a,[role=link]"); return link && text(link) ? text(link) : (((cell as HTMLElement).innerText || cell.textContent || "").split("\n").map(normalize).find(Boolean) ?? ""); };
-        const typeOf = (cell: Element | undefined) => { if (!cell) return null; const nodes = [cell, ...Array.from(cell.querySelectorAll("[aria-label],[title],[data-testid],[data-icon],svg title,img[alt]"))]; return campaignChannel([text(cell), ...nodes.flatMap((node) => node.tagName.toLowerCase() === "title" ? [node.textContent] : [node.getAttribute("aria-label"), node.getAttribute("title"), node.getAttribute("data-testid"), node.getAttribute("data-icon"), node.getAttribute("alt")])]); };
-        const parsedRows: CampaignRow[] = rowElements.map((row, domOrder) => {
-          const cellNodes = Array.from(row.querySelectorAll("td,[role=gridcell],[role=cell]")).filter(visible);
-          const cells = cellNodes.map(text);
-          return { name: nameOf(cellNodes[indexes.name]), status: cells[indexes.status] ?? "", type: typeOf(cellNodes[indexes.type]), sendDate: indexes.date >= 0 ? cells[indexes.date] ?? null : null, openRate: indexes.open >= 0 ? cells[indexes.open] ?? null : null, clickRate: indexes.click >= 0 ? cells[indexes.click] ?? null : null, placedOrderValue: parseCampaignRevenue(cells[indexes.revenue]), domOrder };
-        }).filter((row) => Boolean(row.name));
+        // Only real campaign rows (campaign identity) are parsed; their status comes from the shared semantic reader.
+        // domOrder stays the row's index among ALL rendered rows, so a ranked row maps back to its element.
+        const parsedRows: CampaignRow[] = rowElements.flatMap((row, domOrder) => {
+          const read = readCampaignRow(row, table);
+          if (!read.realCampaignRow) return [];
+          const cells = read.cells.map(text);
+          return [{ name: read.campaignName, status: read.rawStatus, type: read.campaignType === "sms" ? "SMS" : read.campaignType === "email" ? "Email" : null, sendDate: indexes.date >= 0 ? cells[indexes.date] ?? null : null, openRate: indexes.open >= 0 ? cells[indexes.open] ?? null : null, clickRate: indexes.click >= 0 ? cells[indexes.click] ?? null : null, placedOrderValue: parseCampaignRevenue(cells[indexes.revenue]), domOrder }];
+        });
         const visibleEligible = parsedRows.filter((row) => isSentStatus(row.status) && row.placedOrderValue !== null && isDateInRange(row.sendDate, request.period, request.clientTimezone));
         const ranked = rankEligibleCampaigns(visibleEligible, request.desiredCount);
         return { table, rowElements, visibleEligible, ranked, fingerprint: JSON.stringify([visibleEligible.length, ranked.map(rowFingerprint)]) };
@@ -863,9 +933,11 @@ export async function prepareCampaignsCaptureDocument(request: CampaignsCaptureR
       // exactly the ranked Sent campaigns, contiguous from the top. Anything else fails before any screenshot.
       // Table rows paint in DOM order, so the crop holds every data row up to the last ranked one.
       const lastRanked = Math.max(...targetRows.map((row) => rowElements.indexOf(row)));
-      const shownRows = rowElements.slice(0, lastRanked + 1).filter(isDataRow);
-      const nonSent = shownRows.filter((row) => !isSentStatus(cellsOf(row)[selected.indexes.status] ?? ""));
-      if (nonSent.length) return failure("TOP_CAMPAIGNS_NON_SENT_ROW_IN_VIEW", "A campaign that is not Sent would be visible in the Top Campaigns crop.", { statuses: nonSent.map((row) => cellsOf(row)[selected.indexes.status] ?? "").slice(0, 5), statusFilter });
+      // Every real campaign row in the crop must be Sent; structural rows (spacers, expansion children) carry no campaign.
+      const shownReads = rowElements.slice(0, lastRanked + 1).map((row) => readCampaignRow(row, selected)).filter((read) => read.realCampaignRow);
+      const shownRows = shownReads.map((read) => read.row);
+      const nonSent = shownReads.filter((read) => !isSentStatus(read.rawStatus));
+      if (nonSent.length) return failure("TOP_CAMPAIGNS_NON_SENT_ROW_IN_VIEW", "A campaign that is not Sent would be visible in the Top Campaigns crop.", { statuses: nonSent.map((read) => read.rawStatus).slice(0, 5), rows: nonSent.slice(0, 5).map(rowDiagnostic), statusFilter });
       const shownValues = shownRows.map((row) => parseCampaignRevenue(cellsOf(row)[selected.indexes.revenue]) ?? Number.NaN);
       const shownDescending = shownValues.every((value, index) => Number.isFinite(value) && (index === 0 || value <= shownValues[index - 1]!));
       if (!shownDescending || shownRows.length !== targetRows.length || shownRows.some((row, index) => row !== targetRows[index])) return failure("TOP_CAMPAIGNS_SORT_UNPROVEN", "The top-ranked Sent campaigns are not the first rows Klaviyo renders, so a contiguous crop would show other campaigns.", { sort: sortDiagnostics });
